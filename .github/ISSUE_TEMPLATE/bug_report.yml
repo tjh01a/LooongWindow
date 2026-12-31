@@ -1,0 +1,25 @@
+name: Bug 反馈
+description: 反馈 LooongWindow 使用中遇到的 Bug 或兼容性问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 请简要描述你遇到的问题及复现步骤
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 运行环境
+      description: 可在软件「关于与维护」中点击“复制环境信息”直接粘贴到此处
+      placeholder: "Win11 24H2 | 2560x1440@165Hz | DPI 125% | NVIDIA RTX 4070 | Mode B"
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息（可选）
+      description: 是否使用了 Wallpaper Engine、TranslucentTB、多显示器、自动隐藏任务栏等

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <radialGradient id="levelGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#8CE8FF" stop-opacity="0.95"/>
+      <stop offset="45%" stop-color="#38BDF8" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="frameGrad" x1="6" y1="18" x2="58" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="50%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+  </defs>
+  <!-- Subtle dark rounded squircle backing for clear legibility on both light & dark wallpapers -->
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#frameGrad)" stroke="#38BDF8" stroke-opacity="0.22" stroke-width="1.5"/>
+  <!-- Minimalist curved ultrawide monitor line art -->
+  <path d="M12 22 C22 25.5, 42 25.5, 52 22 L52 42 C42 38.5, 22 38.5, 12 42 Z"
+        stroke="#F1F5F9" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Restrained cyan center spirit-level glow & bead -->
+  <circle cx="32" cy="32" r="9.5" fill="url(#levelGlow)"/>
+  <circle cx="32" cy="32" r="4.2" fill="#67E8F9"/>
+</svg>

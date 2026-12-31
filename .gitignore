@@ -1,0 +1,33 @@
+# Build outputs
+bin/
+obj/
+dist/
+publish/
+*.exe
+*.dll
+*.pdb
+*.zip
+*.7z
+
+# Logs, diagnostics & personal data (NEVER commit!)
+debug_logs/
+logs/
+*.log
+*_debug_*.md
+*_rec_*.md
+settings.json
+virtual_layout.json
+window_snapshot.json
+original_layout_backup.json
+running.lock
+
+# Visual Studio / VS Code / OS
+.vs/
+.vscode/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+Thumbs.db
+Desktop.ini
+.DS_Store

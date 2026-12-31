@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\widewindow.ico</ApplicationIcon>
+    <AssemblyName>LooongWindow</AssemblyName>
+    <RootNamespace>WideWindow</RootNamespace>
+    <Version>1.0.0</Version>
+    <Product>LooongWindow (长长长窗口)</Product>
+    <Authors>tjh01a</Authors>
+    <Description>Native-grade ultrawide virtual desktop viewport for Windows 11.</Description>
+    <RepositoryUrl>https://github.com/tjh01a/LooongWindow</RepositoryUrl>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Using Include="System.IO" />
+    <EmbeddedResource Include="Assets\logo_dark_strokes.png" />
+    <EmbeddedResource Include="Assets\logo_light_strokes.png" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Vortice.D3DCompiler" Version="3.6.2" />
+    <PackageReference Include="Vortice.Direct3D11" Version="3.6.2" />
+    <PackageReference Include="Vortice.DirectComposition" Version="3.6.2" />
+  </ItemGroup>
+
+</Project>
