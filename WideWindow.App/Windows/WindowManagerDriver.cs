@@ -103,8 +103,10 @@ public sealed class WindowManagerDriver : IDisposable
     private IntPtr _moveSizeStartHook;
     private IntPtr _moveSizeEndHook;
     private IntPtr _minimizeStartHook;
+    private IntPtr _minimizeEndHook;
     private IntPtr _objectShowHook;
     private IntPtr _objectDestroyHook;
+    private IntPtr _objectUncloakedHook;
 
     private readonly System.Threading.Timer _edgeDragTimer;
     private readonly AutoResetEvent _moveWakeEvent = new(false);
@@ -146,7 +148,7 @@ public sealed class WindowManagerDriver : IDisposable
         _edgeDragTimer = new System.Threading.Timer(OnEdgeDragPoll, null, Timeout.Infinite, Timeout.Infinite);
         _moveWorkerThread = new Thread(WindowMoveWorkerLoop)
         {
-            Name = "WideWindow.WindowMoveWorker",
+            Name = "LooongWindow.WindowMoveWorker",
             IsBackground = true,
             Priority = ThreadPriority.AboveNormal
         };
@@ -173,11 +175,17 @@ public sealed class WindowManagerDriver : IDisposable
         _minimizeStartHook = Win32.SetWinEventHook(
             Win32.EVENT_SYSTEM_MINIMIZESTART, Win32.EVENT_SYSTEM_MINIMIZESTART,
             IntPtr.Zero, _winEventProc, 0, 0, flags);
+        _minimizeEndHook = Win32.SetWinEventHook(
+            Win32.EVENT_SYSTEM_MINIMIZEEND, Win32.EVENT_SYSTEM_MINIMIZEEND,
+            IntPtr.Zero, _winEventProc, 0, 0, flags);
         _objectShowHook = Win32.SetWinEventHook(
             Win32.EVENT_OBJECT_SHOW, Win32.EVENT_OBJECT_SHOW,
             IntPtr.Zero, _winEventProc, 0, 0, flags);
         _objectDestroyHook = Win32.SetWinEventHook(
             Win32.EVENT_OBJECT_DESTROY, Win32.EVENT_OBJECT_DESTROY,
+            IntPtr.Zero, _winEventProc, 0, 0, flags);
+        _objectUncloakedHook = Win32.SetWinEventHook(
+            Win32.EVENT_OBJECT_UNCLOAKED, Win32.EVENT_OBJECT_UNCLOAKED,
             IntPtr.Zero, _winEventProc, 0, 0, flags);
 
         DebugLogger.Log("ModeB", "WinEvent hooks installed (MoveSizeStart/End, MinimizeStart, ObjectShow, ObjectDestroy).");
@@ -191,8 +199,10 @@ public sealed class WindowManagerDriver : IDisposable
         if (_moveSizeStartHook != IntPtr.Zero) { Win32.UnhookWinEvent(_moveSizeStartHook); _moveSizeStartHook = IntPtr.Zero; }
         if (_moveSizeEndHook != IntPtr.Zero) { Win32.UnhookWinEvent(_moveSizeEndHook); _moveSizeEndHook = IntPtr.Zero; }
         if (_minimizeStartHook != IntPtr.Zero) { Win32.UnhookWinEvent(_minimizeStartHook); _minimizeStartHook = IntPtr.Zero; }
+        if (_minimizeEndHook != IntPtr.Zero) { Win32.UnhookWinEvent(_minimizeEndHook); _minimizeEndHook = IntPtr.Zero; }
         if (_objectShowHook != IntPtr.Zero) { Win32.UnhookWinEvent(_objectShowHook); _objectShowHook = IntPtr.Zero; }
         if (_objectDestroyHook != IntPtr.Zero) { Win32.UnhookWinEvent(_objectDestroyHook); _objectDestroyHook = IntPtr.Zero; }
+        if (_objectUncloakedHook != IntPtr.Zero) { Win32.UnhookWinEvent(_objectUncloakedHook); _objectUncloakedHook = IntPtr.Zero; }
         _winEventProc = null;
     }
 
@@ -714,13 +724,10 @@ public sealed class WindowManagerDriver : IDisposable
                 IntPtr hdwp = Win32.BeginDeferWindowPos(activeMoves.Count);
                 if (hdwp != IntPtr.Zero)
                 {
-                    // Atomic DWM transaction for ALL visible windows at once:
-                    // - Zero inter-window spacing drift / accordion jitter
-                    // - Zero cross-process async message-queue backlog -> exact same spring damping as icons!
-                    // - ALWAYS free the last valid HDWP handle even when DeferWindowPos fails, preventing
-                    //   Win11 ERROR_NO_MORE_USER_HANDLES (10,000 handle exhaustion)!
+                    // CRITICAL FIX: DeferWindowPos ONLY supports standard SWP flags — SWP_DEFERERASE (0x2000) is
+                    // INVALID for DeferWindowPos and previously caused 100% ERROR_INVALID_PARAMETER (87) fallback!
                     const uint flags = Win32.SWP_NOSIZE | Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE |
-                                       Win32.SWP_NOOWNERZORDER | Win32.SWP_NOSENDCHANGING | Win32.SWP_DEFERERASE;
+                                       Win32.SWP_NOOWNERZORDER | Win32.SWP_NOSENDCHANGING;
                     IntPtr lastValidHdwp = hdwp;
                     bool deferFailed = false;
                     ManagedWindow? failedWin = null;
@@ -856,10 +863,27 @@ public sealed class WindowManagerDriver : IDisposable
         if (eventType == Win32.EVENT_SYSTEM_MINIMIZESTART)
         {
             bool isManaged;
-            lock (_lock) isManaged = _managed.ContainsKey(hwnd);
+            lock (_lock)
+            {
+                isManaged = _managed.TryGetValue(hwnd, out var mw);
+                if (isManaged && mw != null) mw.CachedMovable = false;
+            }
             if (isManaged)
             {
                 Volatile.Write(ref _suppressFocusGlideUntilTick, Environment.TickCount64 + 500);
+            }
+            return;
+        }
+
+        if (eventType == Win32.EVENT_SYSTEM_MINIMIZEEND || eventType == Win32.EVENT_OBJECT_UNCLOAKED)
+        {
+            lock (_lock)
+            {
+                if (_managed.TryGetValue(hwnd, out var mw))
+                {
+                    mw.CachedMovable = true;
+                    mw.LastStateCheckTick = 0; // force fresh rect/state check on next tick
+                }
             }
             return;
         }
@@ -1366,6 +1390,28 @@ public sealed class WindowManagerDriver : IDisposable
             }
         }
         return sb.ToString().TrimEnd();
+    }
+
+    public List<HudWindowBadge> GetHudWindowBadges()
+    {
+        var list = new List<HudWindowBadge>();
+        lock (_lock)
+        {
+            foreach (var w in _managed.Values)
+            {
+                list.Add(new HudWindowBadge(
+                    w.ProcessName,
+                    w.LastAppliedX,
+                    w.LastKnownY,
+                    w.Width,
+                    w.Height,
+                    w.VirtualX,
+                    w.CachedMovable,
+                    _uipiBlocked.Contains(w.Hwnd),
+                    w.Hwnd == _draggingHwnd));
+            }
+        }
+        return list;
     }
 
     public string GetDiagnosticSummary()

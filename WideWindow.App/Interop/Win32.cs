@@ -21,7 +21,9 @@ internal static class Win32
     public const int PBT_APMRESUMESUSPEND = 0x0007;
     public const uint WM_WINDOWPOSCHANGING = 0x0046;
     public const uint WM_SETCURSOR = 0x0020;
+    public const uint WM_NCHITTEST = 0x0084;
     public const uint WM_KEYDOWN = 0x0100;
+    public const int HTTRANSPARENT = -1;
     public const int HTCLIENT = 1;
     public const int IDC_ARROW = 32512;
     public const uint WM_MOUSEMOVE = 0x0200;
@@ -102,9 +104,11 @@ internal static class Win32
     public const uint EVENT_SYSTEM_MOVESIZESTART = 0x000A;
     public const uint EVENT_SYSTEM_MOVESIZEEND = 0x000B;
     public const uint EVENT_SYSTEM_MINIMIZESTART = 0x0016;
+    public const uint EVENT_SYSTEM_MINIMIZEEND = 0x0017;
     public const uint EVENT_OBJECT_DESTROY = 0x8001;
     public const uint EVENT_OBJECT_SHOW = 0x8002;
     public const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
+    public const uint EVENT_OBJECT_UNCLOAKED = 0x8018;
     public const int OBJID_WINDOW = 0;
     public const int CHILDID_SELF = 0;
     public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
@@ -620,6 +624,37 @@ internal static class Win32
 
     [DllImport("shell32.dll")]
     public static extern UIntPtr SHAppBarMessage(uint dwMessage, ref APPBARDATA pData);
+
+    public const int ULW_ALPHA = 0x02;
+    public const byte AC_SRC_OVER = 0x00;
+    public const byte AC_SRC_ALPHA = 0x01;
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    public struct BLENDFUNCTION
+    {
+        public byte BlendOp;
+        public byte BlendFlags;
+        public byte SourceConstantAlpha;
+        public byte AlphaFormat;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SIZE_WIN32
+    {
+        public int cx;
+        public int cy;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool UpdateLayeredWindow(
+        IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE_WIN32 psize,
+        IntPtr hdcSrc, ref POINT pptSrc, uint crKey, ref BLENDFUNCTION pblend, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetDC(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
 
     [DllImport("gdi32.dll")]
     public static extern int GdiFlush();

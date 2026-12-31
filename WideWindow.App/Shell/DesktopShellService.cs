@@ -94,58 +94,62 @@ public static class DesktopShellService
 
     /// <summary>
     /// Zero-injection official Shell COM reader:
-    /// IShellWindows(SWC_DESKTOP) -> IServiceProvider -> IShellBrowser -> IFolderView::Items / GetItemPosition.
+    /// IShellWindows(SWC_DESKTOP) via safe IDispatch -> IServiceProvider -> IShellBrowser -> IFolderView::ItemCount / Item / GetItemPosition.
     /// Avoids OpenProcess / VirtualAllocEx / ReadProcessMemory into explorer.exe completely (AV & anti-cheat safe!).
     /// </summary>
     public static List<FolderViewDesktopIcon>? ReadDesktopIconsViaFolderView()
     {
         object? swObj = null;
         object? dispObj = null;
-        object? browserObj = null;
-        object? viewObj = null;
-        object? fvObj = null;
-        object? folderObj = null;
-        IEnumIDList? enumList = null;
+        IntPtr pBrowser = IntPtr.Zero;
+        IntPtr pView = IntPtr.Zero;
+        IShellFolder? desktopFolder = null;
 
         try
         {
             var swType = Type.GetTypeFromCLSID(CLSID_ShellWindows);
             if (swType == null) return null;
             swObj = Activator.CreateInstance(swType);
-            if (swObj is not IShellWindows shellWindows) return null;
+            if (swObj == null) return null;
 
-            object vtLoc = 0; // CSIDL_DESKTOP
-            object vtEmpty = Type.Missing;
-            dispObj = shellWindows.FindWindowSW(ref vtLoc, ref vtEmpty, SWC_DESKTOP, out _, SWFO_NEEDDISPATCH);
+            // Use IDispatch late-binding with VT_EMPTY (null) for pvarLocRoot -> 100% immune to vtable/VARIANT mismatch!
+            object?[] args = [0 /* CSIDL_DESKTOP */, null, SWC_DESKTOP, 0, SWFO_NEEDDISPATCH];
+            var pm = new System.Reflection.ParameterModifier(5);
+            pm[0] = true;
+            pm[1] = true;
+            pm[3] = true;
+            dispObj = swType.InvokeMember(
+                "FindWindowSW",
+                System.Reflection.BindingFlags.InvokeMethod,
+                null,
+                swObj,
+                args,
+                [pm],
+                null,
+                null);
+
             if (dispObj is not IComServiceProvider sp) return null;
 
             Guid sid = SID_STopLevelBrowser;
             Guid iidSb = IID_IShellBrowser;
-            if (sp.QueryService(ref sid, ref iidSb, out browserObj) != 0 || browserObj is not IShellBrowser sb)
+            if (sp.QueryService(ref sid, ref iidSb, out pBrowser) != 0 || pBrowser == IntPtr.Zero)
                 return null;
 
-            if (sb.QueryActiveShellView(out viewObj) != 0 || viewObj == null)
+            var sb = (IShellBrowser)Marshal.GetObjectForIUnknown(pBrowser);
+            if (sb.QueryActiveShellView(out pView) != 0 || pView == IntPtr.Zero)
                 return null;
 
-            if (viewObj is not IFolderView fv) return null;
+            if (Marshal.GetObjectForIUnknown(pView) is not IFolderView fv) return null;
 
-            Guid iidSf = IID_IShellFolder;
-            if (fv.GetFolder(ref iidSf, out folderObj) != 0 || folderObj is not IShellFolder desktopFolder)
+            if (SHGetDesktopFolder(out desktopFolder) != 0 || desktopFolder == null)
                 return null;
 
             if (fv.ItemCount(SVGIO_ALLVIEW, out int count) != 0 || count < 0) return null;
             var results = new List<FolderViewDesktopIcon>(Math.Max(16, count));
 
-            Guid iidEnum = typeof(IEnumIDList).GUID;
-            if (fv.Items(SVGIO_ALLVIEW, ref iidEnum, out object? enumObj) != 0 || enumObj is not IEnumIDList itemsEnum)
-                return null;
-            enumList = itemsEnum;
-
-            IntPtr[] pidls = new IntPtr[1];
-            while (enumList.Next(1, pidls, out uint fetched) == 0 && fetched == 1)
+            for (int i = 0; i < count; i++)
             {
-                IntPtr pidl = pidls[0];
-                if (pidl == IntPtr.Zero) continue;
+                if (fv.Item(i, out IntPtr pidl) != 0 || pidl == IntPtr.Zero) continue;
                 try
                 {
                     if (fv.GetItemPosition(pidl, out POINT pos) != 0) continue;
@@ -203,11 +207,9 @@ public static class DesktopShellService
         }
         finally
         {
-            if (enumList != null) try { Marshal.ReleaseComObject(enumList); } catch { }
-            if (folderObj != null && Marshal.IsComObject(folderObj)) try { Marshal.ReleaseComObject(folderObj); } catch { }
-            if (fvObj != null && Marshal.IsComObject(fvObj)) try { Marshal.ReleaseComObject(fvObj); } catch { }
-            if (viewObj != null && Marshal.IsComObject(viewObj)) try { Marshal.ReleaseComObject(viewObj); } catch { }
-            if (browserObj != null && Marshal.IsComObject(browserObj)) try { Marshal.ReleaseComObject(browserObj); } catch { }
+            if (desktopFolder != null) try { Marshal.ReleaseComObject(desktopFolder); } catch { }
+            if (pView != IntPtr.Zero) Marshal.Release(pView);
+            if (pBrowser != IntPtr.Zero) Marshal.Release(pBrowser);
             if (dispObj != null && Marshal.IsComObject(dispObj)) try { Marshal.ReleaseComObject(dispObj); } catch { }
             if (swObj != null && Marshal.IsComObject(swObj)) try { Marshal.ReleaseComObject(swObj); } catch { }
         }
@@ -1111,27 +1113,10 @@ public static class DesktopShellService
         [PreserveSig] int GetImage(SIZE size, uint flags, out IntPtr phbm);
     }
 
-    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsDual), Guid("85CB6900-4D95-11CF-960C-0080C7F4EE85")]
-    private interface IShellWindows
-    {
-        int Count { get; }
-        [return: MarshalAs(UnmanagedType.IDispatch)] object Item(object index);
-        [return: MarshalAs(UnmanagedType.IUnknown)] object _NewEnum();
-        void Register([MarshalAs(UnmanagedType.IDispatch)] object pid, int hwnd, int swClass, out int plCookie);
-        void RegisterPending(int lThreadId, ref object pvarloc, ref object pvarlocRoot, int swClass, out int plCookie);
-        void Revoke(int lCookie);
-        void OnNavigate(int lCookie, ref object pvarloc);
-        void OnActivated(int lCookie, bool fActive);
-        [return: MarshalAs(UnmanagedType.IDispatch)]
-        object? FindWindowSW(ref object pvarloc, ref object pvarlocRoot, int swClass, out int pHWND, int swfwOptions);
-        void OnCreated(int lCookie, [MarshalAs(UnmanagedType.IUnknown)] object punk);
-        void ProcessAttachDetach(bool fAttach);
-    }
-
     [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("6D5140C1-7436-11CE-8034-00AA006009FA")]
     private interface IComServiceProvider
     {
-        [PreserveSig] int QueryService(ref Guid guidService, ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object? ppvObject);
+        [PreserveSig] int QueryService(ref Guid guidService, ref Guid riid, out IntPtr ppvObject);
     }
 
     [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("000214E2-0000-0000-C000-000000000046")]
@@ -1149,8 +1134,8 @@ public static class DesktopShellService
         [PreserveSig] int GetViewStateStream(uint grfMode, out IntPtr ppStrm);
         [PreserveSig] int GetControlWindow(uint id, out IntPtr phwnd);
         [PreserveSig] int SendControlMsg(uint id, uint uMsg, IntPtr wParam, IntPtr lParam, out IntPtr pret);
-        [PreserveSig] int QueryActiveShellView([MarshalAs(UnmanagedType.IUnknown)] out object? ppshv);
-        [PreserveSig] int OnViewWindowActive([MarshalAs(UnmanagedType.IUnknown)] object ppshv);
+        [PreserveSig] int QueryActiveShellView(out IntPtr ppshv);
+        [PreserveSig] int OnViewWindowActive(IntPtr ppshv);
         [PreserveSig] int SetToolbarItems(IntPtr lpButtons, uint nButtons, uint uFlags);
     }
 
@@ -1159,10 +1144,10 @@ public static class DesktopShellService
     {
         [PreserveSig] int GetCurrentViewMode(out uint pViewMode);
         [PreserveSig] int SetCurrentViewMode(uint viewMode);
-        [PreserveSig] int GetFolder(ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object? ppv);
+        [PreserveSig] int GetFolder(ref Guid riid, out IntPtr ppv);
         [PreserveSig] int Item(int iItemIndex, out IntPtr ppidl);
         [PreserveSig] int ItemCount(uint uFlags, out int pcItems);
-        [PreserveSig] int Items(uint uFlags, ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object? ppv);
+        [PreserveSig] int Items(uint uFlags, ref Guid riid, out IntPtr ppv);
         [PreserveSig] int GetSelectionMarkedItem(out int piItem);
         [PreserveSig] int GetFocusedItem(out int piItem);
         [PreserveSig] int GetItemPosition(IntPtr pidl, out POINT ppt);

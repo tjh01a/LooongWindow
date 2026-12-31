@@ -28,6 +28,7 @@ public sealed class MouseHookService : IDisposable
     private bool _disposed;
 
     public bool VerboseWheelLog { get; set; } = false; // Default off in production to keep WH_MOUSE_LL nanosecond-fast & avoid disk I/O (P2-4)
+    public DebugVisualHud? VisualHud { get; set; }
 
     public event Action<int>? ScrollImpulse;
     public event Action? HotzoneWheelTriggered;
@@ -68,11 +69,24 @@ public sealed class MouseHookService : IDisposable
 
     private IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && (uint)wParam == Win32.WM_MOUSEWHEEL)
+        if (nCode >= 0)
         {
-            if (TryHandleMouseWheel(lParam))
+            uint msg = (uint)wParam;
+            if (msg == Win32.WM_MOUSEWHEEL)
             {
-                return (IntPtr)1;
+                if (TryHandleMouseWheel(lParam))
+                {
+                    return (IntPtr)1;
+                }
+            }
+            else if (VisualHud is { IsEnabled: true } hud &&
+                (msg == Win32.WM_LBUTTONDOWN || msg == Win32.WM_LBUTTONUP ||
+                 msg == Win32.WM_RBUTTONDOWN || msg == Win32.WM_RBUTTONUP))
+            {
+                var hs = Marshal.PtrToStructure<Win32.MSLLHOOKSTRUCT>(lParam);
+                bool isRight = msg == Win32.WM_RBUTTONDOWN || msg == Win32.WM_RBUTTONUP;
+                bool isDown = msg == Win32.WM_LBUTTONDOWN || msg == Win32.WM_RBUTTONDOWN;
+                hud.NotifyMouseButton(hs.pt.X, hs.pt.Y, isRight, isDown);
             }
         }
 
@@ -225,6 +239,10 @@ public sealed class MouseHookService : IDisposable
         }
 
         DebugLogger.Telemetry.LastWheelDecision = summary;
+        if (VisualHud is { IsEnabled: true } hud)
+        {
+            hud.NotifyWheel(pt.X, pt.Y, delta, decision, intercepted);
+        }
     }
 
     private static bool IsConfiguredModifierPressed(ScrollModifierKey key) => key switch

@@ -19,9 +19,11 @@ public sealed class DebugWindow : Form
     private readonly LevelIndicatorWindow? _indicator;
     private readonly MouseHookService _mouseHook;
     private readonly SleepDetector _sleepDetector;
+    private readonly DebugVisualHud? _visualHud;
     private readonly Action<WorkMode> _onModeChanged;
 
     private readonly ComboBox _modeCombo;
+    private readonly CheckBox _hudCheck;
     private readonly CheckBox _topMostCheck;
     private readonly CheckBox _pixelSnapCheck;
     private readonly CheckBox _bypassSleepCheck;
@@ -46,7 +48,8 @@ public sealed class DebugWindow : Form
         LevelIndicatorWindow? indicator,
         MouseHookService mouseHook,
         SleepDetector sleepDetector,
-        Action<WorkMode> onModeChanged)
+        Action<WorkMode> onModeChanged,
+        DebugVisualHud? visualHud = null)
     {
         _settings = settings;
         _engine = engine;
@@ -55,6 +58,7 @@ public sealed class DebugWindow : Form
         _indicator = indicator;
         _mouseHook = mouseHook;
         _sleepDetector = sleepDetector;
+        _visualHud = visualHud;
         _onModeChanged = onModeChanged;
 
         Text = "LooongWindow 调试台 · 实时性能与诊断";
@@ -142,9 +146,25 @@ public sealed class DebugWindow : Form
         };
         row0.Controls.Add(_bypassSleepCheck);
 
-        _verboseWheelCheck = new CheckBox { Text = "滚轮日志", AutoSize = true, Checked = true, Margin = new Padding(4, 4, 0, 0) };
+        _verboseWheelCheck = new CheckBox { Text = "滚轮日志", AutoSize = true, Checked = _mouseHook.VerboseWheelLog, Margin = new Padding(4, 4, 4, 0) };
         _verboseWheelCheck.CheckedChanged += (_, _) => _mouseHook.VerboseWheelLog = _verboseWheelCheck.Checked;
         row0.Controls.Add(_verboseWheelCheck);
+
+        _hudCheck = new CheckBox
+        {
+            Text = "屏幕调试HUD(录屏显操作)",
+            AutoSize = true,
+            Checked = _visualHud?.IsEnabled ?? false,
+            ForeColor = Color.FromArgb(0, 115, 200),
+            Font = new Font(Font, FontStyle.Bold),
+            Margin = new Padding(6, 4, 0, 0)
+        };
+        _hudCheck.CheckedChanged += (_, _) =>
+        {
+            _visualHud?.SetEnabled(_hudCheck.Checked);
+            if (_hudCheck.Checked) _verboseWheelCheck.Checked = true;
+        };
+        row0.Controls.Add(_hudCheck);
 
         // Row 1: Action buttons
         var row1 = new FlowLayoutPanel
@@ -506,10 +526,19 @@ public sealed class DebugWindow : Form
         }
     }
 
+    public void SyncHudCheckbox(bool enabled)
+    {
+        if (IsDisposed) return;
+        if (_hudCheck.Checked != enabled) _hudCheck.Checked = enabled;
+        if (enabled && !_verboseWheelCheck.Checked) _verboseWheelCheck.Checked = true;
+    }
+
     private void ToggleLogRecording()
     {
         if (!DebugLogger.IsRecording)
         {
+            // Auto-enable verbose wheel logging while recording so the .md report captures every mouse decision!
+            _verboseWheelCheck.Checked = true;
             _engine.ResetPerfStats();
             DebugLogger.StartRecording();
             _recordBtn.BackColor = Color.FromArgb(205, 48, 48);

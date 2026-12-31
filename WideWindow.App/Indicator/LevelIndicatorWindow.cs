@@ -26,13 +26,16 @@ public sealed class LevelIndicatorWindow : IDisposable
 
     private sealed class IndicatorHostWindow : NativeWindow, IDisposable
     {
+        private readonly Func<int> _interactiveBandTopScreenProvider;
+
         public event Action<int>? LeftClick;
         public event Action<int>? LeftDoubleClick;
         public event Action<int>? MouseWheel;
         public event Action<int>? MouseMoveX;
 
-        public IndicatorHostWindow(int x, int y, int w, int h)
+        public IndicatorHostWindow(int x, int y, int w, int h, Func<int> interactiveBandTopScreenProvider)
         {
+            _interactiveBandTopScreenProvider = interactiveBandTopScreenProvider;
             var cp = new CreateParams
             {
                 Caption = "LooongWindow.LevelIndicator",
@@ -56,6 +59,19 @@ public sealed class LevelIndicatorWindow : IDisposable
         {
             switch ((uint)m.Msg)
             {
+                case Win32.WM_NCHITTEST:
+                    {
+                        // Upper upward-glow canvas (~180px) MUST remain 100% click-through ALWAYS!
+                        // Only the bottom ~30dp strip directly above the taskbar accepts clicks/wheel!
+                        int screenY = unchecked((short)((m.LParam.ToInt64() >> 16) & 0xFFFF));
+                        if (screenY < _interactiveBandTopScreenProvider())
+                        {
+                            m.Result = (IntPtr)Win32.HTTRANSPARENT;
+                            return;
+                        }
+                        m.Result = (IntPtr)Win32.HTCLIENT;
+                        return;
+                    }
                 case Win32.WM_SETCURSOR:
                     {
                         IntPtr hand = Win32.LoadCursor(IntPtr.Zero, (IntPtr)32649); // IDC_HAND
@@ -151,7 +167,17 @@ public sealed class LevelIndicatorWindow : IDisposable
 
         _uiSyncContext = SynchronizationContext.Current;
         _geo = ComputeGeometrySnapshot();
-        _host = new IndicatorHostWindow(_geo.WinLeft, _geo.WinTop, _geo.WinWidth, _geo.WinHeight);
+        _host = new IndicatorHostWindow(
+            _geo.WinLeft,
+            _geo.WinTop,
+            _geo.WinWidth,
+            _geo.WinHeight,
+            interactiveBandTopScreenProvider: () =>
+            {
+                var h = _handlesProvider();
+                var g = _geo;
+                return h.WorkBottom - (int)Math.Round(InteractiveBandLogicalPx * g.DpiScale);
+            });
         _renderer = new LevelIndicatorRenderer(_host.Handle, _geo.WinWidth, _geo.WinHeight);
 
         _host.LeftClick += OnLeftClick;

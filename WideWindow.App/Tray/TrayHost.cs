@@ -162,6 +162,7 @@ public sealed class TrayHost : ApplicationContext
     private readonly SystemMessageWindow _msgWindow;
     private readonly NotifyIcon _trayIcon;
     private Icon _currentTrayIcon;
+    private readonly DebugVisualHud _visualHud;
     private readonly DebugWindow _debugWindow;
     private readonly SettingsWindow _settingsWindow;
 
@@ -171,6 +172,7 @@ public sealed class TrayHost : ApplicationContext
     private readonly ToolStripMenuItem _modeBItem;
     private readonly ToolStripMenuItem _wrapModeItem;
     private readonly ToolStripMenuItem _widthMenuItem;
+    private readonly ToolStripMenuItem _devHudItem;
 
     private bool _exiting;
     private bool _pausedForLock;
@@ -258,6 +260,7 @@ public sealed class TrayHost : ApplicationContext
         var pullBackWinsItem = new ToolStripMenuItem("紧急拉回所有窗口到主屏", null, (_, _) => _windowDriver.PullAllWindowsBackToSafeScreen(resetVirtualCoords: false));
         var resetVirtualItem = new ToolStripMenuItem("重置虚拟图标布局为原始位置", null, (_, _) => _driver.ResetVirtualLayoutToNative());
         var debugItem = new ToolStripMenuItem("开发者调试台 (Debug Inspector)", null, (_, _) => ShowDebugWindow());
+        _devHudItem = new ToolStripMenuItem("开发者屏幕调试 HUD (录屏显操作)", null, (_, _) => ToggleVisualHud());
 
         var restoreAndExitItem = new ToolStripMenuItem("恢复原始桌面并退出", null, (_, _) => PerformSafeShutdown(exitApp: true, restoreFromPermanentBackup: true))
         {
@@ -281,13 +284,16 @@ public sealed class TrayHost : ApplicationContext
         menu.Items.Add(pullBackWinsItem);
         menu.Items.Add(resetVirtualItem);
         menu.Items.Add(debugItem);
+        menu.Items.Add(_devHudItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(restoreAndExitItem);
         menu.Items.Add(exitKeepLayoutItem);
 
         menu.Opening += (_, _) => RefreshMenuState();
 
-        _debugWindow = new DebugWindow(_settings, _engine, _driver, _windowDriver, _indicator, _mouseHook, _sleepDetector, SwitchWorkMode);
+        _visualHud = new DebugVisualHud(_settings, _engine, _driver, _windowDriver, _sleepDetector);
+        _mouseHook.VisualHud = _visualHud;
+        _debugWindow = new DebugWindow(_settings, _engine, _driver, _windowDriver, _indicator, _mouseHook, _sleepDetector, SwitchWorkMode, _visualHud);
 
         _settingsWindow = new SettingsWindow(
             _settings,
@@ -354,6 +360,15 @@ public sealed class TrayHost : ApplicationContext
         if (_debugWindow.WindowState == FormWindowState.Minimized)
             _debugWindow.WindowState = FormWindowState.Normal;
         _debugWindow.Activate();
+    }
+
+    private void ToggleVisualHud()
+    {
+        if (_exiting) return;
+        bool next = !_visualHud.IsEnabled;
+        _visualHud.SetEnabled(next);
+        if (next) _mouseHook.VerboseWheelLog = true;
+        _debugWindow.SyncHudCheckbox(next);
     }
 
     private void ShowStartupNotice(bool recoveredFromCrash)
@@ -452,6 +467,7 @@ public sealed class TrayHost : ApplicationContext
         _modeAItem.Checked = _settings.WorkMode == WorkMode.ModeA_IconsOnly;
         _modeBItem.Checked = _settings.WorkMode == WorkMode.ModeB_Ultrawide;
         _wrapModeItem.Checked = _settings.BoundaryMode == BoundaryMode.WrapAround;
+        _devHudItem.Checked = _visualHud.IsEnabled;
 
         foreach (ToolStripItem item in _widthMenuItem.DropDownItems)
         {
@@ -628,6 +644,7 @@ public sealed class TrayHost : ApplicationContext
         _driver.Dispose();
 
         _settingsWindow.ForceClose();
+        _visualHud.Dispose();
         _debugWindow.ForceClose();
         _debugWindow.Dispose();
         _trayIcon.Visible = false;

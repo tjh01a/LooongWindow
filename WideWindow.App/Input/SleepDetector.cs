@@ -211,6 +211,12 @@ public sealed class SleepDetector : IDisposable
 
         string cls = Win32.GetClassNameString(fg);
 
+        // Ignore transient Windows 11 Alt+Tab / Task View / Input Switcher overlays so Alt+Tab never triggers false sleep!
+        if (cls is "XamlExplorerHostIslandWindow" or "MultitaskingViewFrame" or "ForegroundStaging" or "Shell_InputSwitchTopLevelWindow")
+        {
+            return (false, $"Active(ShellSwitcher:{cls})");
+        }
+
         if (Win32.IsZoomed(fg))
         {
             return (true, $"Maximized({cls})");
