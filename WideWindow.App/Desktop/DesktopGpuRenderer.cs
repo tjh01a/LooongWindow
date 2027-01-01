@@ -167,6 +167,7 @@ public sealed class DesktopGpuRenderer : IDisposable
         public event Action<Point>? MouseDoubleClick;
         public event Action<int>? MouseWheel;
         public event Action<Keys>? KeyDown;
+        public event Action<char>? CharInput;
         public event Action? CaptureLost;
         public event Action<string[], Point>? FilesDropped;
 
@@ -318,6 +319,22 @@ public sealed class DesktopGpuRenderer : IDisposable
                 case Win32.WM_KEYDOWN:
                     KeyDown?.Invoke((Keys)m.WParam.ToInt32());
                     return;
+                case Win32.WM_SYSKEYDOWN:
+                    if ((Keys)m.WParam.ToInt32() == Keys.Enter)
+                    {
+                        KeyDown?.Invoke(Keys.Enter | Keys.Alt);
+                        return;
+                    }
+                    break;
+                case Win32.WM_CHAR:
+                    {
+                        char ch = (char)m.WParam.ToInt32();
+                        if (!char.IsControl(ch))
+                        {
+                            CharInput?.Invoke(ch);
+                        }
+                        return;
+                    }
                 case Win32.WM_CAPTURECHANGED:
                     CaptureLost?.Invoke();
                     break;
@@ -453,6 +470,7 @@ float4 PSMain(PSIn input) : SV_TARGET {
 
     // Reusable GDI capture DIB
     private IntPtr _captureDc;
+    private readonly object _captureLock = new();
     private IntPtr _captureDib;
     private IntPtr _captureOldObj;
     private IntPtr _captureBits;
@@ -467,6 +485,7 @@ float4 PSMain(PSIn input) : SV_TARGET {
     private readonly SpriteVertex[] _cpuVerts = new SpriteVertex[MaxBatchQuads * VertsPerQuad];
     private readonly BatchedDraw[] _cpuDraws = new BatchedDraw[MaxBatchQuads];
     private readonly ColorVertex[] _cpuColorVerts = new ColorVertex[MaxUiQuads * 5 * VertsPerQuad];
+    private readonly UiBoxItem[] _singleBoxScratch = new UiBoxItem[1];
 
     private int _originLeft;
     private int _originTop;
@@ -480,7 +499,7 @@ float4 PSMain(PSIn input) : SV_TARGET {
 
     public IntPtr OverlayHandle => _overlayHwnd;
     public bool IsOverlayVisible => _overlayVisible;
-    public bool HasCapture => _sprites.Count > 0;
+    public bool HasCapture { get { lock (_gpuLock) return _sprites.Count > 0; } }
     public int CachedSpriteCount { get { lock (_gpuLock) return _sprites.Count; } }
     public string LastZOrderInfo => _canvasWindow.LastZOrderInfo;
     public int LastDrawQuadCount { get; private set; }
@@ -515,6 +534,11 @@ float4 PSMain(PSIn input) : SV_TARGET {
     {
         add => _canvasWindow.KeyDown += value;
         remove => _canvasWindow.KeyDown -= value;
+    }
+    public event Action<char>? CanvasCharInput
+    {
+        add => _canvasWindow.CharInput += value;
+        remove => _canvasWindow.CharInput -= value;
     }
     public event Action? CanvasCaptureLost
     {
@@ -811,7 +835,12 @@ float4 PSMain(PSIn input) : SV_TARGET {
 
     private void EnsureCaptureDib(int width, int height)
     {
-        if (_captureDc != IntPtr.Zero && _captureW == width && _captureH == height) return;
+        if (_captureDc != IntPtr.Zero && _captureDib != IntPtr.Zero && _captureBits != IntPtr.Zero &&
+            _captureW == width && _captureH == height)
+        {
+            return; // Reuse existing DIB section (avoids 14MB VirtualAlloc each recapture)
+        }
+
         ReleaseCaptureDib();
 
         var bmi = new Win32.BITMAPINFO();
@@ -823,6 +852,13 @@ float4 PSMain(PSIn input) : SV_TARGET {
 
         _captureDc = Win32.CreateCompatibleDC(IntPtr.Zero);
         _captureDib = Win32.CreateDIBSection(_captureDc, ref bmi, 0, out _captureBits, IntPtr.Zero, 0);
+        if (_captureDc == IntPtr.Zero || _captureDib == IntPtr.Zero || _captureBits == IntPtr.Zero)
+        {
+            ReleaseCaptureDib();
+            _captureW = 0;
+            _captureH = 0;
+            return;
+        }
         _captureOldObj = Win32.SelectObject(_captureDc, _captureDib);
         _captureW = width;
         _captureH = height;
@@ -840,34 +876,42 @@ float4 PSMain(PSIn input) : SV_TARGET {
     {
         if (!isNativeDesktopVisible || !Win32.IsWindow(defViewHwnd)) return false;
 
-        lock (_gpuLock)
+        // _captureLock serializes GDI PrintWindow so render loop's _gpuLock is NEVER held during the slow PrintWindow call.
+        lock (_captureLock)
         {
-            if (_disposed || _deviceLost) return false;
-            var sw = Stopwatch.StartNew();
-
             int capBufW = defViewWidth > 0 ? defViewWidth : _width;
             int capBufH = defViewHeight > 0 ? defViewHeight : _height;
-
-            // Clamp huge virtual desktop buffers (e.g. triple monitor) conservatively
             capBufW = Math.Clamp(capBufW, _width, 8192);
             capBufH = Math.Clamp(capBufH, _height, 4096);
 
+            var sw = Stopwatch.StartNew();
             EnsureCaptureDib(capBufW, capBufH);
-            try
+            if (_captureBits == IntPtr.Zero) return false;
+
+            // DefView alpha-blends antialiased text & drop shadows onto the DIB; clear previous pixels to prevent ghosting/doubled shadows.
+            NativeMemory.Clear((void*)_captureBits, (nuint)capBufW * (nuint)capBufH * 4u);
+            bool ok = Win32.PrintWindow(defViewHwnd, _captureDc, 0);
+            Win32.GdiFlush();
+            if (!ok)
             {
-                new Span<byte>(_captureBits.ToPointer(), capBufW * capBufH * 4).Clear();
-                bool ok = Win32.PrintWindow(defViewHwnd, _captureDc, 0);
-                Win32.GdiFlush();
+                DebugLogger.Log("GPU", "PrintWindow(SHELLDLL_DefView, 0) returned false.");
+                return false;
+            }
 
-                if (!ok)
-                {
-                    DebugLogger.Log("GPU", "PrintWindow(SHELLDLL_DefView, 0) returned false.");
-                    return false;
-                }
+            uint rowPitch = (uint)(capBufW * 4);
+            int updatedSprites = 0;
+            int blankSkipped = 0;
+            int maxPageUsed = 0;
+            int totalSpritesAfter = 0;
+            int atlasPagesAfter = 0;
 
-                uint rowPitch = (uint)(capBufW * 4);
-                int updatedSprites = 0;
-                int blankSkipped = 0;
+            // Short _gpuLock section: GPU atlas upload only (~few ms). Clear stale sprite entries before resetting cursors
+            // so overwritten atlas memory can never alias onto uncaptured/fallback sprites.
+            lock (_gpuLock)
+            {
+                if (_disposed || _deviceLost) return false;
+                _sprites.Clear();
+                foreach (var page in _atlasPages) page.ResetCursor();
 
                 foreach (var item in visibleIcons)
                 {
@@ -875,7 +919,6 @@ float4 PSMain(PSIn input) : SV_TARGET {
                     int itemH = item.BoundsBottom - item.BoundsTop;
                     if (itemW <= 0 || itemH <= 0) continue;
 
-                    // Convert monitor-local icon bounds into DefView DIB buffer coordinates
                     int bufL = item.BoundsLeft + cropOffsetX;
                     int bufT = item.BoundsTop + cropOffsetY;
                     int bufR = item.BoundsRight + cropOffsetX;
@@ -888,11 +931,6 @@ float4 PSMain(PSIn input) : SV_TARGET {
                         item.BoundsBottom <= _height &&
                         bufL >= 0 && bufT >= 0 && bufR <= capBufW && bufB <= capBufH;
 
-                    if (!fullyInside && _sprites.ContainsKey(item.Key))
-                    {
-                        continue;
-                    }
-
                     int capL = Math.Clamp(bufL, 0, capBufW);
                     int capT = Math.Clamp(bufT, 0, capBufH);
                     int capR = Math.Clamp(bufR, 0, capBufW);
@@ -900,7 +938,7 @@ float4 PSMain(PSIn input) : SV_TARGET {
 
                     int capW = capR - capL;
                     int capH = capB - capT;
-                    if (capW <= 0 || capH <= 0) continue;
+                    if (capW <= 4 || capH <= 4) continue;
 
                     if (!HasNonZeroAlpha(_captureBits, capBufW, capL, capT, capW, capH))
                     {
@@ -909,10 +947,12 @@ float4 PSMain(PSIn input) : SV_TARGET {
                     }
 
                     IntPtr srcPtr = IntPtr.Add(_captureBits, (capT * capBufW + capL) * 4);
-                    var sprite = AllocateOrReuseAtlasSpriteLocked(item.Key, capW, capH);
+                    var sprite = AllocateOrReuseAtlasSpriteLocked(item.Key, capW, capH, forceNewSlot: true);
+                    if (sprite.AtlasPage < 0) continue;
                     var dstBox = new Box(sprite.AtlasX, sprite.AtlasY, 0, sprite.AtlasX + capW, sprite.AtlasY + capH, 1);
                     _context.UpdateSubresource(_atlasPages[sprite.AtlasPage].Texture, 0, dstBox, srcPtr, rowPitch, rowPitch * (uint)capH);
 
+                    if (sprite.AtlasPage > maxPageUsed) maxPageUsed = sprite.AtlasPage;
                     sprite.OffsetFromItemLeft = capL - bufL;
                     sprite.OffsetFromItemTop = capT - bufT;
                     sprite.ItemBoundsWidth = itemW;
@@ -921,20 +961,25 @@ float4 PSMain(PSIn input) : SV_TARGET {
                     updatedSprites++;
                 }
 
-                sw.Stop();
-                DebugLogger.Log("GPU",
-                    $"Captured native layer @ vp={viewportX:F0} in {sw.Elapsed.TotalMilliseconds:F1}ms (sprites={updatedSprites}/{_sprites.Count}, atlasPages={_atlasPages.Count}{(blankSkipped > 0 ? $", blankSkipped={blankSkipped}" : "")})");
-                return true;
+                // Trim unused trailing atlas textures so memory returns after bulk icon removals.
+                while (_atlasPages.Count > Math.Max(1, maxPageUsed + 1))
+                {
+                    int lastIdx = _atlasPages.Count - 1;
+                    _atlasPages[lastIdx].Dispose();
+                    _atlasPages.RemoveAt(lastIdx);
+                }
+                totalSpritesAfter = _sprites.Count;
+                atlasPagesAfter = _atlasPages.Count;
             }
-            finally
-            {
-                // P2-2: Release 15-33MB GDI DIB section immediately after capture finishes!
-                ReleaseCaptureDib();
-            }
+
+            sw.Stop();
+            DebugLogger.Log("GPU",
+                $"Captured native layer @ vp={viewportX:F0} in {sw.Elapsed.TotalMilliseconds:F1}ms (sprites={updatedSprites}/{totalSpritesAfter}, atlasPages={atlasPagesAfter}{(blankSkipped > 0 ? $", blankSkipped={blankSkipped}" : "")})");
+            return true;
         }
     }
 
-    private CachedSprite AllocateOrReuseAtlasSpriteLocked(string key, int width, int height)
+    private CachedSprite AllocateOrReuseAtlasSpriteLocked(string key, int width, int height, bool forceNewSlot = false)
     {
         if (!_sprites.TryGetValue(key, out var sprite))
         {
@@ -943,7 +988,7 @@ float4 PSMain(PSIn input) : SV_TARGET {
         }
 
         // Fast-path: reuse exact existing atlas slot when dimensions fit
-        if (sprite.AtlasPage >= 0 && sprite.AtlasPage < _atlasPages.Count &&
+        if (!forceNewSlot && sprite.AtlasPage >= 0 && sprite.AtlasPage < _atlasPages.Count &&
             width <= sprite.Width && height <= sprite.Height)
         {
             sprite.Width = width;
@@ -973,7 +1018,11 @@ float4 PSMain(PSIn input) : SV_TARGET {
             var newPage = new AtlasPage(_device);
             _atlasPages.Add(newPage);
             chosenPage = _atlasPages.Count - 1;
-            newPage.TryAllocate(width, height, out ax, out ay);
+            if (!newPage.TryAllocate(width, height, out ax, out ay))
+            {
+                sprite.AtlasPage = -1;
+                return sprite;
+            }
         }
 
         float invSize = 1f / AtlasPage.Size;
@@ -998,6 +1047,7 @@ float4 PSMain(PSIn input) : SV_TARGET {
             if (_disposed || _deviceLost) return;
 
             var sprite = AllocateOrReuseAtlasSpriteLocked(key, width, height);
+            if (sprite.AtlasPage < 0) return;
             uint rowPitch = (uint)(width * 4);
             var dstBox = new Box(sprite.AtlasX, sprite.AtlasY, 0, sprite.AtlasX + width, sprite.AtlasY + height, 1);
             fixed (byte* p = bgra)
@@ -1047,6 +1097,21 @@ float4 PSMain(PSIn input) : SV_TARGET {
         lock (_gpuLock)
         {
             return _sprites.TryGetValue(key, out sprite);
+        }
+    }
+
+    public void ClearAllSprites()
+    {
+        lock (_gpuLock)
+        {
+            _sprites.Clear();
+            foreach (var page in _atlasPages) page.ResetCursor();
+            while (_atlasPages.Count > 1)
+            {
+                int lastIdx = _atlasPages.Count - 1;
+                _atlasPages[lastIdx].Dispose();
+                _atlasPages.RemoveAt(lastIdx);
+            }
         }
     }
 
@@ -1110,6 +1175,12 @@ float4 PSMain(PSIn input) : SV_TARGET {
     /// 3) Optional floating drag-ghost sprites
     /// 4) Optional marquee selection rectangle
     /// </summary>
+    private static bool IsDeviceLostHr(int hr) =>
+        hr == unchecked((int)0x887A0005) || // DXGI_ERROR_DEVICE_REMOVED
+        hr == unchecked((int)0x887A0006) || // DXGI_ERROR_DEVICE_HUNG
+        hr == unchecked((int)0x887A0007) || // DXGI_ERROR_DEVICE_RESET
+        hr == unchecked((int)0x887A0020);   // DXGI_ERROR_DRIVER_INTERNAL_ERROR
+
     public void RenderInteractiveFrame(
         double viewportX,
         VirtualSpaceEngine engine,
@@ -1127,125 +1198,160 @@ float4 PSMain(PSIn input) : SV_TARGET {
                 return;
             }
 
-            var sw = Stopwatch.StartNew();
-            double renderVp = PixelSnapPointSample ? Math.Round(viewportX) : viewportX;
-
-            // Pipeline common state
-            _context.OMSetRenderTargets(_rtv);
-            _context.ClearRenderTargetView(_rtv, new Color4(0, 0, 0, 0));
-            _context.RSSetViewport(new Viewport(0, 0, _width, _height, 0, 1));
-            _context.RSSetState(_rasterState);
-            _context.OMSetBlendState(_premultBlend);
-            _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
-
-            // Pass 1: Hover & Selection backdrop boxes
-            if (backdropBoxes != null && backdropBoxes.Count > 0)
+            try
             {
-                DrawColorBoxes(backdropBoxes);
-            }
+                long t0 = Stopwatch.GetTimestamp();
+                double renderVp = PixelSnapPointSample ? Math.Round(viewportX) : viewportX;
 
-            // Pass 2: Native icon sprites + floating drag ghosts (1 DrawCall per atlas page!)
-            int quadCount = 0;
-            for (int i = 0; i < spriteItems.Count && quadCount < MaxBatchQuads; i++)
-            {
-                var item = spriteItems[i];
-                var spr = item.Sprite;
-                if (spr.AtlasPage < 0 || spr.AtlasPage >= _atlasPages.Count || spr.Width <= 0 || spr.Height <= 0) continue;
+                // Pipeline common state
+                _context.OMSetRenderTargets(_rtv);
+                _context.ClearRenderTargetView(_rtv, new Color4(0, 0, 0, 0));
+                _context.RSSetViewport(new Viewport(0, 0, _width, _height, 0, 1));
+                _context.RSSetState(_rasterState);
+                _context.OMSetBlendState(_premultBlend);
+                _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
 
-                double sx = item.IsScreenSpace
-                    ? item.VirtualLeft
-                    : engine.VirtualToScreenX(item.VirtualLeft + spr.Width * 0.5, renderVp) - spr.Width * 0.5;
-
-                if (sx + spr.Width <= 0 || sx >= _width) continue;
-                PushSpriteQuad(spr, (float)sx, item.ScreenY, spr.Width, spr.Height, item.Alpha, ref quadCount);
-            }
-
-            if (dragGhostItems != null)
-            {
-                for (int i = 0; i < dragGhostItems.Count && quadCount < MaxBatchQuads; i++)
+                // Pass 1: Hover & Selection backdrop boxes
+                if (backdropBoxes != null && backdropBoxes.Count > 0)
                 {
-                    var item = dragGhostItems[i];
-                    var spr = item.Sprite;
-                    if (spr.AtlasPage < 0 || spr.AtlasPage >= _atlasPages.Count || spr.Width <= 0 || spr.Height <= 0) continue;
-
-                    float sx = (float)item.VirtualLeft;
-                    if (sx + spr.Width <= 0 || sx >= _width) continue;
-                    PushSpriteQuad(spr, sx, item.ScreenY, spr.Width, spr.Height, item.Alpha, ref quadCount);
+                    DrawColorBoxes(backdropBoxes);
                 }
-            }
 
-            if (quadCount > 0)
-            {
-                _context.IASetInputLayout(_spriteLayout);
-                _context.VSSetShader(_spriteVs);
-                _context.PSSetShader(_spritePs);
-                _context.PSSetSampler(0, PixelSnapPointSample ? _pointSampler : _linearSampler);
-
-                int vertCount = quadCount * VertsPerQuad;
-                var mapped = _context.Map(_spriteVb, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
-                unsafe
+                // Pass 2: Native icon sprites grouped by AtlasPage (true 1 DrawCall per atlas page) + floating drag ghosts on top
+                int quadCount = 0;
+                int pageCount = _atlasPages.Count;
+                if (pageCount <= 1)
                 {
-                    fixed (SpriteVertex* src = _cpuVerts)
+                    for (int i = 0; i < spriteItems.Count && quadCount < MaxBatchQuads; i++)
                     {
-                        Buffer.MemoryCopy(
-                            src,
-                            mapped.DataPointer.ToPointer(),
-                            vertCount * sizeof(SpriteVertex),
-                            vertCount * sizeof(SpriteVertex));
+                        var item = spriteItems[i];
+                        var spr = item.Sprite;
+                        if (spr.AtlasPage < 0 || spr.AtlasPage >= pageCount || spr.Width <= 0 || spr.Height <= 0) continue;
+
+                        double sx = item.IsScreenSpace
+                            ? item.VirtualLeft
+                            : engine.VirtualToScreenX(item.VirtualLeft + spr.Width * 0.5, renderVp) - spr.Width * 0.5;
+
+                        if (sx + spr.Width <= 0 || sx >= _width) continue;
+                        PushSpriteQuad(spr, (float)sx, item.ScreenY, spr.Width, spr.Height, item.Alpha, ref quadCount);
                     }
                 }
-                _context.Unmap(_spriteVb, 0);
-
-                uint stride = (uint)Marshal.SizeOf<SpriteVertex>();
-                _context.IASetVertexBuffer(0, _spriteVb, stride);
-
-                // Coalesce contiguous quads on the same atlas page into a single DrawCall!
-                int runStart = 0;
-                int runPage = _cpuDraws[0].AtlasPage;
-                int runCount = 1;
-                for (int i = 1; i < quadCount; i++)
+                else
                 {
-                    int page = _cpuDraws[i].AtlasPage;
-                    if (page == runPage)
+                    for (int p = 0; p < pageCount && quadCount < MaxBatchQuads; p++)
                     {
-                        runCount++;
-                    }
-                    else
-                    {
-                        _context.PSSetShaderResource(0, _atlasPages[runPage].Srv);
-                        _context.Draw((uint)(runCount * VertsPerQuad), (uint)_cpuDraws[runStart].StartVertex);
-                        runStart = i;
-                        runPage = page;
-                        runCount = 1;
+                        for (int i = 0; i < spriteItems.Count && quadCount < MaxBatchQuads; i++)
+                        {
+                            var item = spriteItems[i];
+                            var spr = item.Sprite;
+                            if (spr.AtlasPage != p || spr.Width <= 0 || spr.Height <= 0) continue;
+
+                            double sx = item.IsScreenSpace
+                                ? item.VirtualLeft
+                                : engine.VirtualToScreenX(item.VirtualLeft + spr.Width * 0.5, renderVp) - spr.Width * 0.5;
+
+                            if (sx + spr.Width <= 0 || sx >= _width) continue;
+                            PushSpriteQuad(spr, (float)sx, item.ScreenY, spr.Width, spr.Height, item.Alpha, ref quadCount);
+                        }
                     }
                 }
-                _context.PSSetShaderResource(0, _atlasPages[runPage].Srv);
-                _context.Draw((uint)(runCount * VertsPerQuad), (uint)_cpuDraws[runStart].StartVertex);
-            }
 
-            // Pass 3: Marquee selection box on top of icons
-            if (marqueeBox.HasValue)
-            {
-                DrawColorBoxes([marqueeBox.Value]);
-            }
-
-            var presentResult = _swapChain.Present(0, PresentFlags.None);
-            if (presentResult.Failure)
-            {
-                DebugLogger.Log("GPU", $"Present returned 0x{presentResult.Code:X} (vendor={DebugLogger.Telemetry.GpuVendor})");
-                if (presentResult.Code == unchecked((int)0x887A0005) ||
-                    presentResult.Code == unchecked((int)0x887A0007))
+                if (dragGhostItems != null)
                 {
-                    _deviceLost = true;
-                    TryRecoverDeviceLocked();
-                }
-                return;
-            }
-            _dcompDevice.Commit();
+                    for (int i = 0; i < dragGhostItems.Count && quadCount < MaxBatchQuads; i++)
+                    {
+                        var item = dragGhostItems[i];
+                        var spr = item.Sprite;
+                        if (spr.AtlasPage < 0 || spr.AtlasPage >= pageCount || spr.Width <= 0 || spr.Height <= 0) continue;
 
-            sw.Stop();
-            LastDrawQuadCount = quadCount;
-            LastGpuDrawMs = sw.Elapsed.TotalMilliseconds;
+                        float sx = (float)item.VirtualLeft;
+                        if (sx + spr.Width <= 0 || sx >= _width) continue;
+                        PushSpriteQuad(spr, sx, item.ScreenY, spr.Width, spr.Height, item.Alpha, ref quadCount);
+                    }
+                }
+
+                if (quadCount > 0)
+                {
+                    _context.IASetInputLayout(_spriteLayout);
+                    _context.VSSetShader(_spriteVs);
+                    _context.PSSetShader(_spritePs);
+                    _context.PSSetSampler(0, PixelSnapPointSample ? _pointSampler : _linearSampler);
+
+                    int vertCount = quadCount * VertsPerQuad;
+                    var mapped = _context.Map(_spriteVb, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+                    unsafe
+                    {
+                        fixed (SpriteVertex* src = _cpuVerts)
+                        {
+                            Buffer.MemoryCopy(
+                                src,
+                                mapped.DataPointer.ToPointer(),
+                                vertCount * sizeof(SpriteVertex),
+                                vertCount * sizeof(SpriteVertex));
+                        }
+                    }
+                    _context.Unmap(_spriteVb, 0);
+
+                    uint stride = (uint)Marshal.SizeOf<SpriteVertex>();
+                    _context.IASetVertexBuffer(0, _spriteVb, stride);
+
+                    // Coalesce contiguous quads on the same atlas page into a single DrawCall!
+                    int runStart = 0;
+                    int runPage = _cpuDraws[0].AtlasPage;
+                    int runCount = 1;
+                    for (int i = 1; i < quadCount; i++)
+                    {
+                        int page = _cpuDraws[i].AtlasPage;
+                        if (page == runPage)
+                        {
+                            runCount++;
+                        }
+                        else
+                        {
+                            _context.PSSetShaderResource(0, _atlasPages[runPage].Srv);
+                            _context.Draw((uint)(runCount * VertsPerQuad), (uint)_cpuDraws[runStart].StartVertex);
+                            runStart = i;
+                            runPage = page;
+                            runCount = 1;
+                        }
+                    }
+                    _context.PSSetShaderResource(0, _atlasPages[runPage].Srv);
+                    _context.Draw((uint)(runCount * VertsPerQuad), (uint)_cpuDraws[runStart].StartVertex);
+                }
+
+                // Pass 3: Marquee selection box on top of icons (zero-alloc scratch array)
+                if (marqueeBox.HasValue)
+                {
+                    _singleBoxScratch[0] = marqueeBox.Value;
+                    DrawColorBoxes(_singleBoxScratch);
+                }
+
+                var presentResult = _swapChain.Present(0, PresentFlags.None);
+                if (presentResult.Failure)
+                {
+                    DebugLogger.Log("GPU", $"Present returned 0x{presentResult.Code:X} (vendor={DebugLogger.Telemetry.GpuVendor})");
+                    if (IsDeviceLostHr(presentResult.Code))
+                    {
+                        _deviceLost = true;
+                        TryRecoverDeviceLocked();
+                    }
+                    return;
+                }
+                _dcompDevice.Commit();
+
+                LastDrawQuadCount = quadCount;
+                LastGpuDrawMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            }
+            catch (SharpGen.Runtime.SharpGenException ex) when (IsDeviceLostHr(ex.HResult))
+            {
+                DebugLogger.Log("GPU", $"D3D device lost during render (0x{ex.HResult:X}); scheduling recovery.");
+                _deviceLost = true;
+                TryRecoverDeviceLocked();
+            }
+            catch (Exception ex)
+            {
+                DebugLogger.Log("GPU", $"RenderInteractiveFrame error: {ex.Message}");
+            }
         }
     }
 
@@ -1365,15 +1471,20 @@ float4 PSMain(PSIn input) : SV_TARGET {
 
     public void Dispose()
     {
-        lock (_gpuLock)
-        {
-            if (_disposed) return;
-            _disposed = true;
+        // Clear & hide overlay BEFORE marking _disposed and outside locks to avoid cross-thread ShowWindow deadlocks.
+        try { HideOverlay(); } catch { }
 
-            HideOverlay();
-            DisposeD3DObjectsLocked();
-            ReleaseCaptureDib();
-            _canvasWindow.Dispose();
+        lock (_captureLock)
+        {
+            lock (_gpuLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                DisposeD3DObjectsLocked();
+                ReleaseCaptureDib();
+            }
         }
+
+        try { _canvasWindow.Dispose(); } catch { }
     }
 }

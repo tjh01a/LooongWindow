@@ -52,7 +52,7 @@ public static class DesktopWindowFinder
 
         Win32.GetWindowThreadProcessId(listView, out uint pid);
 
-        IntPtr hMon = Win32.MonitorFromWindow(progman, Win32.MONITOR_DEFAULTTOPRIMARY);
+        IntPtr hMon = Win32.MonitorFromPoint(new Win32.POINT(0, 0), Win32.MONITOR_DEFAULTTOPRIMARY);
         var mi = new Win32.MONITORINFOEX { cbSize = Marshal.SizeOf<Win32.MONITORINFOEX>() };
         Win32.GetMonitorInfo(hMon, ref mi);
 
@@ -73,7 +73,10 @@ public static class DesktopWindowFinder
         uint dpiX = 96;
         try
         {
-            Win32.GetDpiForMonitor(hMon, 0, out dpiX, out _);
+            if (Win32.GetDpiForMonitor(hMon, 0, out dpiX, out _) != 0 || dpiX == 0)
+            {
+                dpiX = 96;
+            }
         }
         catch
         {

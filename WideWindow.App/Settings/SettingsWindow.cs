@@ -10,6 +10,7 @@ using WideWindow.Core;
 using WideWindow.Desktop;
 using WideWindow.Diagnostics;
 using WideWindow.Indicator;
+using WideWindow.Input;
 using WideWindow.Interop;
 using WideWindow.Tray;
 using WideWindow.Windows;
@@ -46,6 +47,7 @@ public sealed class SettingsWindow : Window
         new("general",   "常规与模式",   "M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1v-9.5z"),
         new("space",     "空间与手感",   "M2 9.5C7 11.5 17 11.5 22 9.5V16.5C17 14.5 7 14.5 2 16.5Z M12 13a1.5 1.5 0 1 0 0-.01"),
         new("indicator", "底部水平仪",   "M3 16h18 M6 16c2-5 10-5 12 0 M12 8v2"),
+        new("edge",      "边缘毛玻璃光", "M4 3v18 M20 3v18 M4 12h3 M17 12h3 M9 7h6 M9 17h6"),
         new("safety",    "窗口与安全",   "M12 3l7 3v5c0 5-3 8.5-7 10-4-1.5-7-5-7-10V6l7-3z"),
         new("about",     "关于与维护",   "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M12 16v-4 M12 8h.01")
     ];
@@ -55,6 +57,7 @@ public sealed class SettingsWindow : Window
     private readonly DesktopIconDriver _driver;
     private readonly WindowManagerDriver _windowDriver;
     private readonly LevelIndicatorWindow? _indicator;
+    private readonly SleepDetector? _sleepDetector;
     private readonly Action<bool> _onEnabledChanged;
     private readonly Action<WorkMode> _onModeChanged;
     private readonly Action _onHotkeyChanged;
@@ -113,13 +116,15 @@ public sealed class SettingsWindow : Window
         Action onOpenDebugWindow,
         Action onRestoreOriginalDesktop,
         Action onResetVirtualLayout,
-        Action onOpenLogsDir)
+        Action onOpenLogsDir,
+        SleepDetector? sleepDetector = null)
     {
         _settings = settings;
         _engine = engine;
         _driver = driver;
         _windowDriver = windowDriver;
         _indicator = indicator;
+        _sleepDetector = sleepDetector;
         _onEnabledChanged = onEnabledChanged;
         _onModeChanged = onModeChanged;
         _onHotkeyChanged = onHotkeyChanged;
@@ -128,7 +133,7 @@ public sealed class SettingsWindow : Window
         _onResetVirtualLayout = onResetVirtualLayout;
         _onOpenLogsDir = onOpenLogsDir;
 
-        Title = "LooongWindow 长长长窗口 — 设置";
+        Title = Loc.T("LooongWindow — 设置");
         Width = 940;
         Height = 690;
         MinWidth = 800;
@@ -144,9 +149,29 @@ public sealed class SettingsWindow : Window
         SelectTab("general");
 
         SourceInitialized += (_, _) => ApplyWin11MicaBackdrop();
+        IsVisibleChanged += (_, _) =>
+        {
+            if (IsVisible)
+            {
+                SelectTab(_activeTab, preserveScroll: true);
+            }
+        };
+        Deactivated += (_, _) =>
+        {
+            if (_capturingHotkey)
+            {
+                _capturingHotkey = false;
+                Keyboard.ClearFocus();
+            }
+        };
         Closing += (_, e) =>
         {
             StopSmoothScroll();
+            if (_capturingHotkey)
+            {
+                _capturingHotkey = false;
+                Keyboard.ClearFocus();
+            }
             if (!_allowClose)
             {
                 e.Cancel = true;
@@ -278,6 +303,7 @@ public sealed class SettingsWindow : Window
     {
         var res = Resources;
         res.Clear();
+        res.MergedDictionaries.Clear();
         res["WwAccent"] = _accentBrush;
         res["WwTrack"] = _trackBg;
         res["WwScrollThumb"] = _scrollThumbBg;
@@ -450,7 +476,7 @@ public sealed class SettingsWindow : Window
         });
         brandText.Children.Add(new TextBlock
         {
-            Text = "长长长窗口 · v1.0",
+            Text = Loc.T("长长长窗口 · v1.0"),
             FontSize = 11.2,
             Foreground = _textSecondary
         });
@@ -495,7 +521,7 @@ public sealed class SettingsWindow : Window
             };
             var lbl = new TextBlock
             {
-                Text = tab.Title,
+                Text = Loc.T(tab.Title),
                 FontSize = 13.5,
                 Foreground = _textPrimary,
                 Margin = new Thickness(11, 0, 0, 0),
@@ -550,8 +576,15 @@ public sealed class SettingsWindow : Window
         _pageSubBlock.Margin = new Thickness(0, 4, 0, 0);
         header.Children.Add(_pageTitleBlock);
         header.Children.Add(_pageSubBlock);
-        Grid.SetRow(header, 0);
-        rightGrid.Children.Add(header);
+
+        var headerDock = new DockPanel { Margin = new Thickness(4, 0, 8, 16) };
+        var langSwitch = BuildLanguageSwitch();
+        DockPanel.SetDock(langSwitch, Dock.Right);
+        headerDock.Children.Add(langSwitch);
+        header.Margin = new Thickness(0);
+        headerDock.Children.Add(header);
+        Grid.SetRow(headerDock, 0);
+        rightGrid.Children.Add(headerDock);
 
         _mainScroll = new ScrollViewer
         {
@@ -564,6 +597,20 @@ public sealed class SettingsWindow : Window
             PanningMode = PanningMode.VerticalOnly
         };
         _mainScroll.PreviewMouseWheel += OnMainScrollPreviewWheel;
+        _mainScroll.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            if (_scrollAnimating && e.OriginalSource is DependencyObject dep)
+            {
+                for (var cur = dep; cur != null; cur = VisualTreeHelper.GetParent(cur))
+                {
+                    if (cur is System.Windows.Controls.Primitives.ScrollBar)
+                    {
+                        StopSmoothScroll();
+                        break;
+                    }
+                }
+            }
+        };
         _mainScroll.ScrollChanged += (_, e) =>
         {
             // Keep target synced when user drags scrollbar thumb directly
@@ -582,6 +629,91 @@ public sealed class SettingsWindow : Window
         root.Children.Add(rightGrid);
 
         Content = root;
+        TranslateVisualTree(root);
+        Title = Loc.T("LooongWindow — 设置");
+    }
+
+    private FrameworkElement BuildLanguageSwitch()
+    {
+        var pill = new Border
+        {
+            Background = _controlBg,
+            BorderBrush = _cardBorder,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(3),
+            VerticalAlignment = WpfVerticalAlignment.Top,
+            Margin = new Thickness(12, 2, 0, 0),
+            Cursor = System.Windows.Input.Cursors.Hand,
+            ToolTip = Loc.IsEnglish ? "界面语言 / Language" : "Language / 界面语言"
+        };
+
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        Border MakeSeg(string label, string code)
+        {
+            bool active = (code == "en") == Loc.IsEnglish;
+            var b = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(11, 4, 11, 4),
+                Background = active ? _accentBrush : WpfBrushes.Transparent
+            };
+            b.Child = new TextBlock
+            {
+                Text = Loc.T(label),
+                FontSize = 12.2,
+                FontWeight = active ? FontWeights.SemiBold : FontWeights.Medium,
+                Foreground = active ? Freeze(new SolidColorBrush(Colors.White)) : _textSecondary
+            };
+            b.MouseLeftButtonUp += (_, _) => SwitchLanguage(code);
+            return b;
+        }
+
+        var segZh = MakeSeg("中文", "zh");
+        var segEn = MakeSeg("EN", "en");
+        Grid.SetColumn(segZh, 0);
+        Grid.SetColumn(segEn, 1);
+        grid.Children.Add(segZh);
+        grid.Children.Add(segEn);
+        pill.Child = grid;
+        return pill;
+    }
+
+    private void SwitchLanguage(string code)
+    {
+        string target = code == "en" ? "en" : "zh";
+        if ((target == "en") == Loc.IsEnglish) return;
+        _settings.UiLanguage = target;
+        _settings.Save();
+        Loc.SetLanguage(target);
+        RefreshThemeAndPage();
+        Title = Loc.T("LooongWindow — 设置");
+    }
+
+    private void TranslateVisualTree(DependencyObject root)
+    {
+        if (root == null) return;
+        int count;
+        try { count = VisualTreeHelper.GetChildrenCount(root); } catch { return; }
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            switch (child)
+            {
+                case TextBlock tb when !string.IsNullOrEmpty(tb.Text):
+                    tb.Text = Loc.T(tb.Text);
+                    break;
+                case WpfButton btn when btn.Content is string bs:
+                    btn.Content = Loc.T(bs);
+                    break;
+            }
+            if (child is FrameworkElement fe && fe.ToolTip is string tipStr)
+                fe.ToolTip = Loc.T(tipStr);
+            TranslateVisualTree(child);
+        }
     }
 
     #region Smooth Damped Vertical Scroll (Apple/macOS feel)
@@ -649,8 +781,9 @@ public sealed class SettingsWindow : Window
 
     #endregion
 
-    private void SelectTab(string tabId)
+    private void SelectTab(string tabId, bool preserveScroll = false)
     {
+        double savedOffset = preserveScroll && _mainScroll != null ? _mainScroll.VerticalOffset : 0;
         _activeTab = tabId;
         _capturingHotkey = false;
         StopSmoothScroll();
@@ -664,20 +797,25 @@ public sealed class SettingsWindow : Window
             icon.Stroke = active ? _accentBrush : _textSecondary;
         }
 
-        (_pageTitleBlock.Text, _pageSubBlock.Text, _pageHost.Content) = tabId switch
+        (string rawTitle, string rawSub, object pageContent) = tabId switch
         {
             "general" => ("常规与模式", "控制总开关、工作模式、开机自启与快捷键", BuildGeneralPage()),
             "space" => ("空间与手感", "调节虚拟超宽空间倍率、边界与丰富阻尼预设", BuildSpacePage()),
             "indicator" => ("底部水平仪光条", "精选光学主题与毛玻璃颜色、长短、光晕全方位自定义", BuildIndicatorPage()),
+            "edge" => ("屏幕边缘毛玻璃与光效", "上滚图标向右移动时左边缘发光；下滚图标向左移动时右边缘发光", BuildEdgeGlowPage()),
             "safety" => ("窗口与安全恢复", "管理自动休眠规则及一键恢复安全状态", BuildSafetyPage()),
             _ => ("关于与维护", "软件信息、显示环境与开发者调试入口", BuildAboutPage())
         };
+        _pageTitleBlock.Text = Loc.T(rawTitle);
+        _pageSubBlock.Text = Loc.T(rawSub);
+        _pageHost.Content = pageContent;
+        Title = Loc.T("LooongWindow — 设置");
 
         if (_mainScroll != null)
         {
-            _mainScroll.ScrollToVerticalOffset(0);
-            _scrollCurrentY = 0;
-            _scrollTargetY = 0;
+            _mainScroll.ScrollToVerticalOffset(savedOffset);
+            _scrollCurrentY = savedOffset;
+            _scrollTargetY = savedOffset;
         }
     }
 
@@ -702,7 +840,7 @@ public sealed class SettingsWindow : Window
         var modeStack = new StackPanel();
         modeStack.Children.Add(new TextBlock
         {
-            Text = "工作模式",
+            Text = Loc.T("工作模式"),
             FontSize = 14,
             FontWeight = FontWeights.Medium,
             Foreground = _textPrimary,
@@ -777,7 +915,7 @@ public sealed class SettingsWindow : Window
 
         var box = new WpfTextBox
         {
-            Width = 154,
+            Width = Loc.IsEnglish ? 205 : 154,
             Height = 31,
             IsReadOnly = true,
             TextAlignment = TextAlignment.Center,
@@ -787,27 +925,33 @@ public sealed class SettingsWindow : Window
             Foreground = _textPrimary,
             BorderBrush = _cardBorder,
             BorderThickness = new Thickness(1),
-            Text = string.IsNullOrEmpty(_settings.ModeSwitchHotkey) ? "未绑定（点击录入）" : _settings.ModeSwitchHotkey,
+            Text = string.IsNullOrEmpty(_settings.ModeSwitchHotkey) ? Loc.T("未绑定（点击录入）") : _settings.ModeSwitchHotkey,
             Cursor = System.Windows.Input.Cursors.Hand
         };
 
+        InputMethod.SetIsInputMethodEnabled(box, false);
         box.GotFocus += (_, _) =>
         {
             _capturingHotkey = true;
-            box.Text = "请按下组合键...";
+            box.Text = Loc.T("请按下组合键...");
             box.BorderBrush = _accentBrush;
         };
         box.LostFocus += (_, _) =>
         {
             _capturingHotkey = false;
-            box.Text = string.IsNullOrEmpty(_settings.ModeSwitchHotkey) ? "未绑定（点击录入）" : _settings.ModeSwitchHotkey;
+            box.Text = string.IsNullOrEmpty(_settings.ModeSwitchHotkey) ? Loc.T("未绑定（点击录入）") : _settings.ModeSwitchHotkey;
             box.BorderBrush = _cardBorder;
         };
         box.PreviewKeyDown += (_, e) =>
         {
             if (!_capturingHotkey) return;
             e.Handled = true;
-            var key = e.Key == Key.System ? e.SystemKey : e.Key;
+            var key = e.Key switch
+            {
+                Key.System => e.SystemKey,
+                Key.ImeProcessed => e.ImeProcessedKey,
+                _ => e.Key
+            };
             if (key is Key.Escape)
             {
                 Keyboard.ClearFocus();
@@ -816,8 +960,9 @@ public sealed class SettingsWindow : Window
             bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
             bool alt = (Keyboard.Modifiers & ModifierKeys.Alt) != 0;
             bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+            bool win = (Keyboard.Modifiers & ModifierKeys.Windows) != 0;
             var wfKey = (Keys)KeyInterop.VirtualKeyFromKey(key);
-            string formatted = HotkeyHelper.Format(ctrl, alt, shift, wfKey);
+            string formatted = HotkeyHelper.Format(ctrl, alt, shift, win, wfKey);
             if (!string.IsNullOrEmpty(formatted))
             {
                 _settings.ModeSwitchHotkey = formatted;
@@ -833,7 +978,7 @@ public sealed class SettingsWindow : Window
             _settings.ModeSwitchHotkey = string.Empty;
             _settings.Save();
             _onHotkeyChanged();
-            box.Text = "未绑定（点击录入）";
+            box.Text = Loc.T("未绑定（点击录入）");
         });
         clearBtn.Margin = new Thickness(8, 0, 0, 0);
 
@@ -848,7 +993,7 @@ public sealed class SettingsWindow : Window
 
         panel.Children.Add(CreateSliderCard(
             "虚拟空间总宽度（标准屏倍率）",
-            "以当前物理屏幕宽度 W 为单位拼接扩展（默认 3W）",
+            "以当前物理屏幕宽度 W 为单位拼接扩展（默认 4W）",
             2, 10, 1, _settings.ScreenMultiplier,
             v => $"{(int)Math.Round(v)} 块屏 ({(int)Math.Round(v) * _engine.ScreenWidth}px)",
             v =>
@@ -902,14 +1047,14 @@ public sealed class SettingsWindow : Window
         var sStack = new StackPanel();
         sStack.Children.Add(new TextBlock
         {
-            Text = "滑动顺滑度与弹簧阻尼（8 组手感预设）",
+            Text = Loc.T("滑动顺滑度与弹簧阻尼（8 组手感预设）"),
             FontSize = 14,
             FontWeight = FontWeights.Medium,
             Foreground = _textPrimary
         });
         sStack.Children.Add(new TextBlock
         {
-            Text = "ζ < 1.0 带来弹性微回荡；ζ = 1.0 临界零回弹极速刹停；ζ > 1.0 沉稳丝绒无晃动",
+            Text = Loc.T("ζ < 1.0 带来弹性微回荡；ζ = 1.0 临界零回弹极速刹停；ζ > 1.0 沉稳丝绒无晃动"),
             FontSize = 11.6,
             Foreground = _textSecondary,
             Margin = new Thickness(0, 2, 0, 10)
@@ -955,7 +1100,7 @@ public sealed class SettingsWindow : Window
         {
             double cw = w, cz = z;
             var chip = CreatePresetChip($"{name}", () => ApplySpringPreset(cw, cz));
-            chip.ToolTip = $"{tip}  (ω={w:F1}, ζ={z:F2})";
+            chip.ToolTip = Loc.T($"{tip}  (ω={w:F1}, ζ={z:F2})");
             chip.Margin = new Thickness(0, 0, 7, 7);
             presetWrap.Children.Add(chip);
         }
@@ -989,14 +1134,319 @@ public sealed class SettingsWindow : Window
         panel.Children.Add(CreateRowCard("全局辅助触发修饰键", "按住该键在屏幕任意位置滚动滚轮均可触发横移", modCombo));
 
         var hzCombo = CreateCombo(
-            ["自动丝滑（推荐）", "165Hz", "120Hz", "60Hz"],
-            _settings.WindowSyncHzLimit switch { 165 => 1, 120 => 2, 60 => 3, _ => 0 },
+            [$"自动（跟随屏幕刷新率，本机最高 {_engine.RefreshRateHz}Hz）", "320Hz（满高刷）", "240Hz", "165Hz", "120Hz", "90Hz", "60Hz"],
+            _settings.WindowSyncHzLimit switch { 320 => 1, 240 => 2, 165 => 3, 120 => 4, 90 => 5, 60 => 6, _ => 0 },
             idx =>
             {
-                _settings.WindowSyncHzLimit = idx switch { 1 => 165, 2 => 120, 3 => 60, _ => 0 };
+                _settings.WindowSyncHzLimit = idx switch { 1 => 320, 2 => 240, 3 => 165, 4 => 120, 5 => 90, 6 => 60, _ => 0 };
                 _settings.Save();
             });
-        panel.Children.Add(CreateRowCard("模式 B 窗口同步频率", "自动对齐显示器刷新率整数分频（兼容 60~360Hz+）", hzCombo));
+        panel.Children.Add(CreateRowCard("模式 B 窗口同步频率", "自动：窗口跟随屏幕刷新率（如 320Hz）；也可手动锁定 320 / 240Hz 等档位（只影响窗口提交频率，桌面图标始终保持屏幕全刷新）", hzCombo));
+
+        return panel;
+    }
+
+    // ── Developer-recommended light preset: the exact look the project author uses, and the shipped defaults ──
+    private void ApplyDeveloperIndicatorLight()
+    {
+        _settings.IndicatorColorHex = "#FB7185";
+        _settings.IndicatorCenterColorHex = "#FFF1F2";
+        _settings.IndicatorBeamWidthPercent = 3.0;
+        _settings.IndicatorGlowHeightDp = 140;
+        _settings.IndicatorBottomLiftDp = 0;
+        _settings.IndicatorSideMarginPercent = 0.0;
+        _settings.IndicatorIntensity = 1.85;
+        _settings.IndicatorSoftness = 0.72;
+        _settings.IndicatorGrainAmount = 0.12;
+        _settings.IndicatorShowHairline = true;
+        _settings.IndicatorShowCenterNotch = true;
+        _settings.IndicatorEnableHoverReveal = true;
+    }
+
+    private void ApplyDeveloperEdgeLight()
+    {
+        _settings.EnableEdgeEffect = true;
+        _settings.EdgeGlowColorHex = "#66CCFF";
+        _settings.EdgeGlowWidthDp = 105;
+        _settings.EdgeGlowStrength = 0.8;
+        _settings.EdgeGlowBlurStrength = 1.7;
+        _settings.EdgeGlowBeamWidthPercent = 1.5;
+        _settings.EdgeGlowSpotFollowsLoop = false;
+        _settings.EdgeGlowUniformVertical = true;
+        _settings.EdgeGlowFadeInMs = 150;
+        _settings.EdgeGlowHoldMs = 120;
+        _settings.EdgeGlowFadeOutMs = 350;
+    }
+
+    private void ApplyDeveloperLightPreset(string returnTab)
+    {
+        // Only overwrite the page the user actually clicked on (never silently clobber the other light page).
+        if (returnTab == "edge")
+        {
+            ApplyDeveloperEdgeLight();
+            _settings.Save();
+            WideWindow.Indicator.EdgeGlowWindow.Instance?.RefreshGeometry();
+            SelectTab("edge", preserveScroll: true);
+            WideWindow.Indicator.EdgeGlowWindow.Instance?.TriggerPreview(true, 3200);
+        }
+        else
+        {
+            ApplyDeveloperIndicatorLight();
+            _settings.Save();
+            _indicator?.UpdateGeometry();
+            SelectTab("indicator", preserveScroll: true);
+            _indicator?.TriggerPreview(3200);
+        }
+    }
+
+    private UIElement BuildEdgeGlowPage()
+    {
+        var panel = new StackPanel();
+
+        void PreviewEdge(bool left, int ms = 2400) => WideWindow.Indicator.EdgeGlowWindow.Instance?.TriggerPreview(left, ms);
+
+        var topCard = CreateRowCard(
+            "启用左右边缘毛玻璃与发光",
+            "与底部光条同款光效（竖向复用）：滚轮向上亮左边、向下亮右边，慢起慢落不闪烁；停手后自动淡出",
+            new StackPanel
+            {
+                Orientation = WpfOrientation.Horizontal,
+                Children =
+                {
+                    CreateAccentButton("预览左边", () => PreviewEdge(true)),
+                    CreateSmallButtonWithMargin("预览右边", () => PreviewEdge(false), new Thickness(8, 0, 12, 0)),
+                    CreateSmallButtonWithMargin("恢复默认", () =>
+                    {
+                        ApplyDeveloperEdgeLight();
+                        _settings.Save();
+                        WideWindow.Indicator.EdgeGlowWindow.Instance?.RefreshGeometry();
+                        SelectTab("edge", preserveScroll: true);
+                        PreviewEdge(true, 1800);
+                    }, new Thickness(0, 0, 12, 0)),
+                    CreateSwitch(_settings.EnableEdgeEffect, val =>
+                    {
+                        _settings.EnableEdgeEffect = val;
+                        _settings.Save();
+                        if (val) PreviewEdge(true, 2000);
+                        else WideWindow.Indicator.EdgeGlowWindow.Instance?.HideImmediately();
+                    })
+                }
+            });
+        panel.Children.Add(topCard);
+
+        // Light-style presets
+        var edgePresetCard = CreateCardContainer();
+        var epStack = new StackPanel();
+        epStack.Children.Add(new TextBlock
+        {
+            Text = Loc.T("边缘光效预设"),
+            FontSize = 14,
+            FontWeight = FontWeights.Medium,
+            Foreground = _textPrimary,
+            Margin = new Thickness(0, 0, 0, 8)
+        });
+        var epWrap = new WrapPanel();
+        epWrap.Children.Add(CreatePresetChip("★ 开发者推荐（青蓝均匀竖光）", () => ApplyDeveloperLightPreset("edge")));
+        epWrap.Children.Add(CreatePresetChip("追光光斑（跟随循环·慢起慢落）", () =>
+        {
+            _settings.EdgeGlowColorHex = string.Empty;
+            _settings.EdgeGlowWidthDp = 160;
+            _settings.EdgeGlowStrength = 1.0;
+            _settings.EdgeGlowBlurStrength = 1.0;
+            _settings.EdgeGlowBeamWidthPercent = 6.0;
+            _settings.EdgeGlowSpotFollowsLoop = true;
+            _settings.EdgeGlowUniformVertical = false;
+            _settings.EdgeGlowFadeInMs = 450;
+            _settings.EdgeGlowHoldMs = 500;
+            _settings.EdgeGlowFadeOutMs = 900;
+            _settings.Save();
+            WideWindow.Indicator.EdgeGlowWindow.Instance?.RefreshGeometry();
+            SelectTab("edge", preserveScroll: true);
+            PreviewEdge(true, 3200);
+        }));
+        foreach (UIElement el in epWrap.Children)
+        {
+            if (el is FrameworkElement fe) fe.Margin = new Thickness(0, 0, 8, 6);
+        }
+        epStack.Children.Add(epWrap);
+        edgePresetCard.Child = epStack;
+        panel.Children.Add(edgePresetCard);
+
+        // Color card
+        var colorCard = CreateCardContainer();
+        var cStack = new StackPanel();
+        cStack.Children.Add(new TextBlock
+        {
+            Text = Loc.T("边缘光效配色"),
+            FontSize = 14,
+            FontWeight = FontWeights.Medium,
+            Foreground = _textPrimary,
+            Margin = new Thickness(0, 0, 0, 8)
+        });
+        var swWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        cStack.Children.Add(swWrap);
+        var (edgeHexBox, edgeHexPreview) = AddColorPickerRow(
+            cStack,
+            "自定义主光色 (HEX，留空则跟随底部光条)",
+            _settings.EdgeGlowColorHex,
+            hex =>
+            {
+                _settings.EdgeGlowColorHex = string.IsNullOrWhiteSpace(hex) ? string.Empty : hex;
+                _settings.Save();
+                PreviewEdge(true, 2200);
+            },
+            allowEmpty: true,
+            fallbackHexProvider: () => _settings.IndicatorColorHex);
+
+        (string Name, string Hex)[] colors =
+        [
+            ("跟随底部光条", ""),
+            ("冰川青蓝", "#66CCFF"),
+            ("极光紫蓝", "#A78BFA"),
+            ("落日琥珀", "#F59E0B"),
+            ("赛博翡翠", "#34D399"),
+            ("樱落浅粉", "#F472B6"),
+            ("深海蔚蓝", "#3B82F6"),
+            ("珊瑚绯红", "#FB7185")
+        ];
+        foreach (var (name, hex) in colors)
+        {
+            string h = hex;
+            var content = new StackPanel { Orientation = WpfOrientation.Horizontal };
+            content.Children.Add(new Ellipse
+            {
+                Width = 12, Height = 12,
+                Fill = string.IsNullOrEmpty(h) ? HexToBrush(_settings.IndicatorColorHex) : HexToBrush(h),
+                Margin = new Thickness(0, 0, 6, 0)
+            });
+            content.Children.Add(new TextBlock { Text = Loc.T(name), FontSize = 12.2, Foreground = _textPrimary, VerticalAlignment = WpfVerticalAlignment.Center });
+            var btn = new WpfButton
+            {
+                Padding = new Thickness(10, 5.5, 11, 5.5),
+                Margin = new Thickness(0, 0, 8, 8),
+                Background = _controlBg,
+                BorderBrush = _cardBorder,
+                BorderThickness = new Thickness(1),
+                Cursor = System.Windows.Input.Cursors.Hand,
+                Content = content
+            };
+            btn.Click += (_, _) =>
+            {
+                _settings.EdgeGlowColorHex = h;
+                _settings.Save();
+                edgeHexBox.Text = h;
+                edgeHexPreview.Background = HexToBrush(string.IsNullOrEmpty(h) ? _settings.IndicatorColorHex : h);
+                PreviewEdge(true, 2200);
+            };
+            swWrap.Children.Add(btn);
+        }
+        colorCard.Child = cStack;
+        panel.Children.Add(colorCard);
+
+        // Geometry & optics card
+        var optCard = CreateCardContainer();
+        var oStack = new StackPanel();
+        oStack.Children.Add(new TextBlock
+        {
+            Text = Loc.T("光效形态（调整后自动实时生效）"),
+            FontSize = 14,
+            FontWeight = FontWeights.Medium,
+            Foreground = _textPrimary,
+            Margin = new Thickness(0, 0, 0, 8)
+        });
+        AddInlineSlider(oStack, "边缘条带宽度", 80, 320, 5, _settings.EdgeGlowWidthDp, v => $"{v:F0} dp", v =>
+        {
+            _settings.EdgeGlowWidthDp = (int)Math.Round(v);
+            _settings.Save();
+            WideWindow.Indicator.EdgeGlowWindow.Instance?.RefreshGeometry();
+        });
+        AddInlineSlider(oStack, "发光亮度强度", 0.2, 2.0, 0.05, _settings.EdgeGlowStrength, v => $"{v:F2}", v =>
+        {
+            _settings.EdgeGlowStrength = v;
+            _settings.Save();
+        });
+        AddInlineSlider(oStack, "光束柔度（越大越柔）", 0.45, 2.0, 0.05, _settings.EdgeGlowBlurStrength, v => $"{v:F2}", v =>
+        {
+            _settings.EdgeGlowBlurStrength = v;
+            _settings.Save();
+        });
+        AddInlineSlider(oStack, "光束宽度（占边缘长度 %）", 1.5, 20.0, 0.5, _settings.EdgeGlowBeamWidthPercent, v => $"{v:F1}%", v =>
+        {
+            _settings.EdgeGlowBeamWidthPercent = v;
+            _settings.Save();
+        });
+        oStack.Children.Add(CreateSmallButtonWithMargin("点这里实时预览当前形态（左侧）", () => PreviewEdge(true, 3000), new Thickness(0, 6, 0, 0)));
+        optCard.Child = oStack;
+        panel.Children.Add(optCard);
+
+        // Shape switches: fixed spotlight / even vertical column
+        panel.Children.Add(CreateRowCard(
+            "光斑随循环位置上下移动",
+            "开启：光斑像底部光珠一样跟着循环位置滑动；关闭：光斑固定在屏幕正中，不上下移动",
+            CreateSwitch(_settings.EdgeGlowSpotFollowsLoop, val =>
+            {
+                _settings.EdgeGlowSpotFollowsLoop = val;
+                _settings.Save();
+                PreviewEdge(true, 1800);
+            })));
+        panel.Children.Add(CreateRowCard(
+            "整条边缘均匀发光（无光斑）",
+            "不显示单个光斑：整条竖向边缘一起亮，光往屏幕内柔和散开（“竖着均匀”的竖光条）",
+            CreateSwitch(_settings.EdgeGlowUniformVertical, val =>
+            {
+                _settings.EdgeGlowUniformVertical = val;
+                _settings.Save();
+                PreviewEdge(true, 1800);
+            })));
+
+        // Rhythm card: slow attack / hold / slow release so per-notch scrolling never flashes
+        var rhythmCard = CreateCardContainer();
+        var rStack = new StackPanel();
+        rStack.Children.Add(new TextBlock
+        {
+            Text = Loc.T("亮起 / 消失节奏（滚一格不再一闪一闪）"),
+            FontSize = 14,
+            FontWeight = FontWeights.Medium,
+            Foreground = _textPrimary,
+            Margin = new Thickness(0, 0, 0, 8)
+        });
+        void ApplyRhythm(int fadeInMs, int holdMs, int fadeOutMs)
+        {
+            _settings.EdgeGlowFadeInMs = fadeInMs;
+            _settings.EdgeGlowHoldMs = holdMs;
+            _settings.EdgeGlowFadeOutMs = fadeOutMs;
+            _settings.Save();
+            SelectTab("edge", preserveScroll: true);
+            PreviewEdge(true, 3200);
+        }
+        var rhythmWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        rhythmWrap.Children.Add(CreatePresetChip("舒缓（慢起慢落）", () => ApplyRhythm(650, 650, 1400)));
+        rhythmWrap.Children.Add(CreatePresetChip("长亮余韵", () => ApplyRhythm(350, 1500, 1700)));
+        rhythmWrap.Children.Add(CreatePresetChip("标准", () => ApplyRhythm(450, 500, 900)));
+        rhythmWrap.Children.Add(CreatePresetChip("跟手（快起快落）", () => ApplyRhythm(150, 120, 350)));
+        foreach (UIElement el in rhythmWrap.Children)
+        {
+            if (el is FrameworkElement fe) fe.Margin = new Thickness(0, 0, 8, 6);
+        }
+        rStack.Children.Add(rhythmWrap);
+        AddInlineSlider(rStack, "亮起时间（淡入）", 0.10, 2.00, 0.05, _settings.EdgeGlowFadeInMs / 1000.0, v => $"{v:F2} s", v =>
+        {
+            _settings.EdgeGlowFadeInMs = (int)Math.Round(v * 1000);
+            _settings.Save();
+        });
+        AddInlineSlider(rStack, "滚停后保持亮着", 0.0, 2.5, 0.1, _settings.EdgeGlowHoldMs / 1000.0, v => $"{v:F2} s", v =>
+        {
+            _settings.EdgeGlowHoldMs = (int)Math.Round(v * 1000);
+            _settings.Save();
+        });
+        AddInlineSlider(rStack, "消失时间（淡出）", 0.20, 3.00, 0.05, _settings.EdgeGlowFadeOutMs / 1000.0, v => $"{v:F2} s", v =>
+        {
+            _settings.EdgeGlowFadeOutMs = (int)Math.Round(v * 1000);
+            _settings.Save();
+        });
+        rStack.Children.Add(CreateSmallButtonWithMargin("预览一次亮起-淡出（左侧）", () => PreviewEdge(true, 3200), new Thickness(0, 6, 0, 0)));
+        rhythmCard.Child = rStack;
+        panel.Children.Add(rhythmCard);
 
         return panel;
     }
@@ -1016,18 +1466,7 @@ public sealed class SettingsWindow : Window
                     CreateAccentButton("预览光条", () => _indicator?.TriggerPreview(3200)),
                     CreateSmallButtonWithMargin("恢复默认", () =>
                     {
-                        _settings.IndicatorColorHex = "#66CCFF";
-                        _settings.IndicatorCenterColorHex = "#EEF9FF";
-                        _settings.IndicatorBeamWidthPercent = 4.0;
-                        _settings.IndicatorGlowHeightDp = 76;
-                        _settings.IndicatorBottomLiftDp = 4;
-                        _settings.IndicatorSideMarginPercent = 0.0;
-                        _settings.IndicatorIntensity = 1.0;
-                        _settings.IndicatorSoftness = 1.0;
-                        _settings.IndicatorGrainAmount = 0.095;
-                        _settings.IndicatorShowHairline = true;
-                        _settings.IndicatorShowCenterNotch = true;
-                        _settings.IndicatorEnableHoverReveal = true;
+                        ApplyDeveloperIndicatorLight();
                         _settings.IndicatorFadeDelayMs = 1200;
                         _settings.BottomHotzoneLogicalPx = 6;
                         _settings.Save();
@@ -1061,7 +1500,7 @@ public sealed class SettingsWindow : Window
         var stStack = new StackPanel();
         stStack.Children.Add(new TextBlock
         {
-            Text = "光效风格预设",
+            Text = Loc.T("光效风格预设"),
             FontSize = 14,
             FontWeight = FontWeights.Medium,
             Foreground = _textPrimary,
@@ -1085,6 +1524,7 @@ public sealed class SettingsWindow : Window
             _indicator?.TriggerPreview(3200);
             SelectTab("indicator");
         }
+        styleWrap.Children.Add(CreatePresetChip("★ 开发者推荐", () => ApplyDeveloperLightPreset("indicator")));
         styleWrap.Children.Add(CreatePresetChip("Apple 柔雾打光", () => ApplyOpticalPreset(4.0, 76, 4, 0, 1.0, 1.0, 0.095, true, true, true)));
         styleWrap.Children.Add(CreatePresetChip("聚光手电筒",     () => ApplyOpticalPreset(3.0, 96, 2, 0, 1.25, 0.72, 0.12, true, true, true)));
         styleWrap.Children.Add(CreatePresetChip("极简细线",       () => ApplyOpticalPreset(5.0, 38, 2, 12, 0.90, 0.58, 0.03, true, true, false)));
@@ -1103,7 +1543,7 @@ public sealed class SettingsWindow : Window
         var cStack = new StackPanel();
         cStack.Children.Add(new TextBlock
         {
-            Text = "光效配色（8 组精选）",
+            Text = Loc.T("光效配色（8 组精选）"),
             FontSize = 14,
             FontWeight = FontWeights.Medium,
             Foreground = _textPrimary,
@@ -1153,7 +1593,7 @@ public sealed class SettingsWindow : Window
                     Children =
                     {
                         new Ellipse { Width = 12, Height = 12, Fill = HexToBrush(beam), Margin = new Thickness(0, 0, 6, 0) },
-                        new TextBlock { Text = name, FontSize = 12.2, Foreground = _textPrimary, VerticalAlignment = WpfVerticalAlignment.Center }
+                        new TextBlock { Text = Loc.T(name), FontSize = 12.2, Foreground = _textPrimary, VerticalAlignment = WpfVerticalAlignment.Center }
                     }
                 }
             };
@@ -1182,7 +1622,7 @@ public sealed class SettingsWindow : Window
         var szStack = new StackPanel();
         szStack.Children.Add(new TextBlock
         {
-            Text = "大小、长短与位置",
+            Text = Loc.T("大小、长短与位置"),
             FontSize = 14,
             FontWeight = FontWeights.Medium,
             Foreground = _textPrimary,
@@ -1223,7 +1663,7 @@ public sealed class SettingsWindow : Window
         var fxStack = new StackPanel();
         fxStack.Children.Add(new TextBlock
         {
-            Text = "光效质感与交互",
+            Text = Loc.T("光效质感与交互"),
             FontSize = 14,
             FontWeight = FontWeights.Medium,
             Foreground = _textPrimary,
@@ -1294,12 +1734,13 @@ public sealed class SettingsWindow : Window
             {
                 _settings.EnableAutoSleep = v;
                 _settings.Save();
+                _sleepDetector?.Refresh();
             }));
 
         panel.Children.Add(CreateRowCard(
             "一键丝滑回到中心原点",
             "将桌面图标与模式 B 窗口平滑对准初始主屏原点（0）",
-            CreateAccentButton("回到原点", () => _engine.ScrollTo(0, easeOutDurationMs: 280))));
+            CreateAccentButton("回到原点", () => _driver.NotifyScrollToRequested(0))));
 
         panel.Children.Add(CreateRowCard(
             "紧急拉回所有窗口",
@@ -1308,7 +1749,7 @@ public sealed class SettingsWindow : Window
             {
                 int n = _windowDriver.PullAllWindowsBackToSafeScreen(resetVirtualCoords: false);
                 DebugLogger.Log("Settings", $"Pulled back {n} window(s) to safe screen.");
-                SelectTab("safety");
+                SelectTab("safety", preserveScroll: true);
             })));
 
         panel.Children.Add(CreateRowCard(
@@ -1378,7 +1819,7 @@ public sealed class SettingsWindow : Window
         topRow.Children.Add(octocat);
         topRow.Children.Add(new TextBlock
         {
-            Text = "开源免费 · MIT",
+            Text = Loc.T("开源免费 · MIT"),
             FontSize = 11.2,
             FontWeight = FontWeights.SemiBold,
             Foreground = _textPrimary,
@@ -1389,7 +1830,7 @@ public sealed class SettingsWindow : Window
 
         stack.Children.Add(new TextBlock
         {
-            Text = "喜欢长长长窗口？欢迎来 GitHub 点颗 Star 支持！",
+            Text = Loc.T("喜欢长长长窗口？欢迎来 GitHub 点颗 Star 支持！"),
             FontSize = 10.8,
             Foreground = _textSecondary,
             TextWrapping = TextWrapping.Wrap,
@@ -1432,14 +1873,14 @@ public sealed class SettingsWindow : Window
         var hInfo = new StackPanel { Margin = new Thickness(16, 0, 0, 0), VerticalAlignment = WpfVerticalAlignment.Center };
         hInfo.Children.Add(new TextBlock
         {
-            Text = "LooongWindow（长长长窗口）",
+            Text = "LooongWindow",
             FontSize = 18,
             FontWeight = FontWeights.SemiBold,
             Foreground = _textPrimary
         });
         hInfo.Children.Add(new TextBlock
         {
-            Text = "版本 1.0.0 · Windows 11 原生级超宽虚拟桌面视口工具 · MIT 开源",
+            Text = Loc.T("v1.0.0 · 320Hz 帧锁相 · 解析弹簧阻尼 · 图标与窗口同帧推进"),
             FontSize = 12.5,
             Foreground = _textSecondary,
             Margin = new Thickness(0, 3, 0, 0)
@@ -1466,7 +1907,7 @@ public sealed class SettingsWindow : Window
         var envStack = new StackPanel();
         envStack.Children.Add(new TextBlock
         {
-            Text = "当前运行环境",
+            Text = Loc.T("当前运行环境"),
             FontSize = 14,
             FontWeight = FontWeights.Medium,
             Foreground = _textPrimary,
@@ -1522,8 +1963,8 @@ public sealed class SettingsWindow : Window
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var left = new StackPanel { VerticalAlignment = WpfVerticalAlignment.Center, Margin = new Thickness(0, 0, 16, 0) };
-        left.Children.Add(new TextBlock { Text = title, FontSize = 13.8, FontWeight = FontWeights.Medium, Foreground = _textPrimary });
-        left.Children.Add(new TextBlock { Text = subtitle, FontSize = 11.8, Foreground = _textSecondary, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2.5, 0, 0) });
+        left.Children.Add(new TextBlock { Text = Loc.T(title), FontSize = 13.8, FontWeight = FontWeights.Medium, Foreground = _textPrimary, TextWrapping = TextWrapping.Wrap });
+        left.Children.Add(new TextBlock { Text = Loc.T(subtitle), FontSize = 11.8, Foreground = _textSecondary, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2.5, 0, 0) });
 
         Grid.SetColumn(left, 0);
         if (rightControl is FrameworkElement fe) fe.VerticalAlignment = WpfVerticalAlignment.Center;
@@ -1547,8 +1988,8 @@ public sealed class SettingsWindow : Window
             Cursor = System.Windows.Input.Cursors.Hand
         };
         var stack = new StackPanel();
-        stack.Children.Add(new TextBlock { Text = title, FontSize = 13.3, FontWeight = FontWeights.SemiBold, Foreground = _textPrimary });
-        stack.Children.Add(new TextBlock { Text = desc, FontSize = 11.6, Foreground = _textSecondary, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) });
+        stack.Children.Add(new TextBlock { Text = Loc.T(title), FontSize = 13.3, FontWeight = FontWeights.SemiBold, Foreground = _textPrimary, TextWrapping = TextWrapping.Wrap });
+        stack.Children.Add(new TextBlock { Text = Loc.T(desc), FontSize = 11.6, Foreground = _textSecondary, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) });
         card.Child = stack;
         card.MouseLeftButtonUp += (_, _) => onSelect();
         return card;
@@ -1559,12 +2000,12 @@ public sealed class SettingsWindow : Window
         var card = CreateCardContainer();
         var stack = new StackPanel();
         var header = new DockPanel();
-        var valText = new TextBlock { Text = fmt(initial), FontSize = 12.8, FontWeight = FontWeights.SemiBold, Foreground = _accentBrush };
+        var valText = new TextBlock { Text = Loc.T(fmt(initial)), FontSize = 12.8, FontWeight = FontWeights.SemiBold, Foreground = _accentBrush };
         DockPanel.SetDock(valText, Dock.Right);
         header.Children.Add(valText);
-        header.Children.Add(new TextBlock { Text = title, FontSize = 13.8, FontWeight = FontWeights.Medium, Foreground = _textPrimary });
+        header.Children.Add(new TextBlock { Text = Loc.T(title), FontSize = 13.8, FontWeight = FontWeights.Medium, Foreground = _textPrimary, TextWrapping = TextWrapping.Wrap });
         stack.Children.Add(header);
-        stack.Children.Add(new TextBlock { Text = subtitle, FontSize = 11.8, Foreground = _textSecondary, Margin = new Thickness(0, 2.5, 0, 8) });
+        stack.Children.Add(new TextBlock { Text = Loc.T(subtitle), FontSize = 11.8, Foreground = _textSecondary, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2.5, 0, 8) });
 
         var slider = new Slider
         {
@@ -1578,7 +2019,7 @@ public sealed class SettingsWindow : Window
         };
         slider.ValueChanged += (_, e) =>
         {
-            valText.Text = fmt(e.NewValue);
+            valText.Text = Loc.T(fmt(e.NewValue));
             onChanged(e.NewValue);
         };
         stack.Children.Add(slider);
@@ -1589,11 +2030,11 @@ public sealed class SettingsWindow : Window
     private (Slider Slider, TextBlock ValText) AddInlineSlider(StackPanel parent, string label, double min, double max, double step, double initial, Func<double, string> fmt, Action<double> onChanged)
     {
         var grid = new Grid { Margin = new Thickness(0, 6, 0, 6) };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(148) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Loc.IsEnglish ? 218 : 148) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(66) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Loc.IsEnglish ? 80 : 66) });
 
-        var lbl = new TextBlock { Text = label, FontSize = 12.6, Foreground = _textPrimary, VerticalAlignment = WpfVerticalAlignment.Center };
+        var lbl = new TextBlock { Text = Loc.T(label), FontSize = 12.6, Foreground = _textPrimary, VerticalAlignment = WpfVerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 8, 0) };
         var slider = new Slider
         {
             Minimum = min,
@@ -1606,10 +2047,10 @@ public sealed class SettingsWindow : Window
             VerticalAlignment = WpfVerticalAlignment.Center,
             Margin = new Thickness(8, 0, 12, 0)
         };
-        var val = new TextBlock { Text = fmt(initial), FontSize = 12.2, FontWeight = FontWeights.Medium, Foreground = _textSecondary, HorizontalAlignment = WpfHorizontalAlignment.Right, VerticalAlignment = WpfVerticalAlignment.Center };
+        var val = new TextBlock { Text = Loc.T(fmt(initial)), FontSize = 12.2, FontWeight = FontWeights.Medium, Foreground = _textSecondary, HorizontalAlignment = WpfHorizontalAlignment.Right, VerticalAlignment = WpfVerticalAlignment.Center };
         slider.ValueChanged += (_, e) =>
         {
-            val.Text = fmt(e.NewValue);
+            val.Text = Loc.T(fmt(e.NewValue));
             onChanged(e.NewValue);
         };
 
@@ -1623,15 +2064,29 @@ public sealed class SettingsWindow : Window
         return (slider, val);
     }
 
-    private (WpfTextBox HexBox, Border Preview) AddColorPickerRow(StackPanel parent, string label, string initialHex, Action<string> onHexChanged)
+    private sealed class Win32WindowOwner(IntPtr handle) : System.Windows.Forms.IWin32Window
+    {
+        public IntPtr Handle => handle;
+    }
+
+    private (WpfTextBox HexBox, Border Preview) AddColorPickerRow(
+        StackPanel parent,
+        string label,
+        string initialHex,
+        Action<string> onHexChanged,
+        bool allowEmpty = false,
+        Func<string>? fallbackHexProvider = null)
     {
         var grid = new Grid { Margin = new Thickness(0, 5, 0, 5) };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(152) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Loc.IsEnglish ? 210 : 152) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var lbl = new TextBlock { Text = label, FontSize = 12.6, Foreground = _textPrimary, VerticalAlignment = WpfVerticalAlignment.Center };
+        string lastValid = initialHex ?? string.Empty;
+        string ResolvePreviewHex(string raw) => string.IsNullOrWhiteSpace(raw) ? (fallbackHexProvider?.Invoke() ?? "#66CCFF") : raw;
+
+        var lbl = new TextBlock { Text = Loc.T(label), FontSize = 12.6, Foreground = _textPrimary, VerticalAlignment = WpfVerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
         var preview = new Border
         {
             Width = 24,
@@ -1639,14 +2094,14 @@ public sealed class SettingsWindow : Window
             CornerRadius = new CornerRadius(6),
             BorderBrush = _cardBorder,
             BorderThickness = new Thickness(1),
-            Background = HexToBrush(initialHex),
+            Background = HexToBrush(ResolvePreviewHex(lastValid)),
             Margin = new Thickness(0, 0, 8, 0)
         };
         var box = new WpfTextBox
         {
             Width = 88,
             Height = 29,
-            Text = initialHex,
+            Text = lastValid,
             FontSize = 12.2,
             VerticalContentAlignment = WpfVerticalAlignment.Center,
             Background = _controlBg,
@@ -1655,23 +2110,51 @@ public sealed class SettingsWindow : Window
             BorderThickness = new Thickness(1),
             Padding = new Thickness(7, 0, 7, 0)
         };
-        box.LostFocus += (_, _) =>
+
+        void CommitBox()
         {
-            if (TryNormalizeHex(box.Text, out string norm))
+            if (allowEmpty && string.IsNullOrWhiteSpace(box.Text))
             {
+                lastValid = string.Empty;
+                box.Text = string.Empty;
+                preview.Background = HexToBrush(ResolvePreviewHex(string.Empty));
+                onHexChanged(string.Empty);
+            }
+            else if (TryNormalizeHex(box.Text, out string norm))
+            {
+                lastValid = norm;
                 box.Text = norm;
                 preview.Background = HexToBrush(norm);
                 onHexChanged(norm);
+            }
+            else
+            {
+                box.Text = lastValid;
+            }
+        }
+
+        box.LostFocus += (_, _) => CommitBox();
+        box.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter)
+            {
+                CommitBox();
+                Keyboard.ClearFocus();
+                e.Handled = true;
             }
         };
         var pickBtn = CreateSmallButton("拾色器", () =>
         {
             using var dlg = new System.Windows.Forms.ColorDialog { FullOpen = true };
-            if (TryNormalizeHex(box.Text, out string norm))
+            if (TryNormalizeHex(ResolvePreviewHex(box.Text), out string norm))
             {
                 dlg.Color = System.Drawing.ColorTranslator.FromHtml(norm);
             }
-            if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+            IntPtr ownerHwnd = new WindowInteropHelper(this).Handle;
+            var res = ownerHwnd != IntPtr.Zero
+                ? dlg.ShowDialog(new Win32WindowOwner(ownerHwnd))
+                : dlg.ShowDialog();
+            if (res == System.Windows.Forms.DialogResult.OK)
             {
                 string hex = $"#{dlg.Color.R:X2}{dlg.Color.G:X2}{dlg.Color.B:X2}";
                 box.Text = hex;
@@ -1699,7 +2182,7 @@ public sealed class SettingsWindow : Window
         var sw = CreateSwitch(initial, onChanged);
         DockPanel.SetDock(sw, Dock.Right);
         dock.Children.Add(sw);
-        dock.Children.Add(new TextBlock { Text = label, FontSize = 12.6, Foreground = _textPrimary, VerticalAlignment = WpfVerticalAlignment.Center });
+        dock.Children.Add(new TextBlock { Text = Loc.T(label), FontSize = 12.6, Foreground = _textPrimary, VerticalAlignment = WpfVerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
         return dock;
     }
 
@@ -1743,14 +2226,15 @@ public sealed class SettingsWindow : Window
 
     private WpfComboBox CreateCombo(string[] items, int selectedIdx, Action<int> onChanged)
     {
+        double comboW = Loc.IsEnglish ? Math.Clamp(items.Select(i => Loc.T(i).Length).DefaultIfEmpty(10).Max() * 6.6 + 40, 210, 340) : 190;
         var combo = new WpfComboBox
         {
-            Width = 190,
+            Width = comboW,
             Height = 31,
             FontSize = 12.5,
             VerticalContentAlignment = WpfVerticalAlignment.Center
         };
-        foreach (var it in items) combo.Items.Add(it);
+        foreach (var it in items) combo.Items.Add(Loc.T(it));
         combo.SelectedIndex = Math.Clamp(selectedIdx, 0, Math.Max(0, items.Length - 1));
         combo.SelectionChanged += (_, _) =>
         {
@@ -1763,7 +2247,7 @@ public sealed class SettingsWindow : Window
     {
         var btn = new WpfButton
         {
-            Content = text,
+            Content = Loc.T(text),
             Padding = new Thickness(13, 6, 13, 6),
             FontSize = 12.4,
             Background = _controlBg,
@@ -1787,7 +2271,7 @@ public sealed class SettingsWindow : Window
     {
         var btn = new WpfButton
         {
-            Content = text,
+            Content = Loc.T(text),
             Padding = new Thickness(15, 6, 15, 6),
             FontSize = 12.5,
             FontWeight = FontWeights.Medium,
@@ -1804,7 +2288,7 @@ public sealed class SettingsWindow : Window
     {
         var btn = new WpfButton
         {
-            Content = text,
+            Content = Loc.T(text),
             Padding = new Thickness(15, 6, 15, 6),
             FontSize = 12.5,
             FontWeight = FontWeights.Medium,
@@ -1828,14 +2312,31 @@ public sealed class SettingsWindow : Window
     private UIElement CreateInfoLine(string key, string value)
     {
         var grid = new Grid { Margin = new Thickness(0, 3.5, 0, 3.5) };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Loc.IsEnglish ? 168 : 120) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.Children.Add(new TextBlock { Text = key, FontSize = 12.5, Foreground = _textSecondary });
-        var val = new TextBlock { Text = value, FontSize = 12.5, Foreground = _textPrimary, TextWrapping = TextWrapping.Wrap };
+        grid.Children.Add(new TextBlock { Text = Loc.T(key), FontSize = 12.5, Foreground = _textSecondary, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 10, 0) });
+        var val = new TextBlock { Text = Loc.T(value), FontSize = 12.5, Foreground = _textPrimary, TextWrapping = TextWrapping.Wrap };
         Grid.SetColumn(val, 1);
         grid.Children.Add(val);
         return grid;
     }
+
+    private static readonly Lazy<System.Windows.Media.Imaging.BitmapImage?> CachedBrandImage = new(() =>
+    {
+        try
+        {
+            using var stream = IconFactory.OpenBrandPngStream(lightStrokes: false);
+            if (stream == null) return null;
+            var bi = new System.Windows.Media.Imaging.BitmapImage();
+            bi.BeginInit();
+            bi.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+            bi.StreamSource = stream;
+            bi.EndInit();
+            bi.Freeze();
+            return bi;
+        }
+        catch { return null; }
+    });
 
     private UIElement CreateBrandMark(double size)
     {
@@ -1849,29 +2350,17 @@ public sealed class SettingsWindow : Window
         };
         host.Children.Add(bg);
 
-        try
+        if (CachedBrandImage.Value is { } bi)
         {
-            using var stream = IconFactory.OpenBrandPngStream(lightStrokes: false);
-            if (stream != null)
+            var img = new System.Windows.Controls.Image
             {
-                var bi = new System.Windows.Media.Imaging.BitmapImage();
-                bi.BeginInit();
-                bi.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
-                bi.StreamSource = stream;
-                bi.EndInit();
-                bi.Freeze();
-
-                var img = new System.Windows.Controls.Image
-                {
-                    Source = bi,
-                    Stretch = Stretch.Uniform,
-                    Margin = new Thickness(size * 0.08)
-                };
-                RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
-                host.Children.Add(img);
-            }
+                Source = bi,
+                Stretch = Stretch.Uniform,
+                Margin = new Thickness(size * 0.08)
+            };
+            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+            host.Children.Add(img);
         }
-        catch { }
 
         return host;
     }

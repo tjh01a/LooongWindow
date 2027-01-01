@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -6,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
 using WideWindow.Diagnostics;
+using Win32 = WideWindow.Interop.Win32;
 
 namespace WideWindow.Shell;
 
@@ -103,6 +105,8 @@ public static class DesktopShellService
         object? dispObj = null;
         IntPtr pBrowser = IntPtr.Zero;
         IntPtr pView = IntPtr.Zero;
+        IShellBrowser? sb = null;
+        IFolderView? fv = null;
         IShellFolder? desktopFolder = null;
 
         try
@@ -135,11 +139,16 @@ public static class DesktopShellService
             if (sp.QueryService(ref sid, ref iidSb, out pBrowser) != 0 || pBrowser == IntPtr.Zero)
                 return null;
 
-            var sb = (IShellBrowser)Marshal.GetObjectForIUnknown(pBrowser);
+            sb = (IShellBrowser)Marshal.GetObjectForIUnknown(pBrowser);
             if (sb.QueryActiveShellView(out pView) != 0 || pView == IntPtr.Zero)
                 return null;
 
-            if (Marshal.GetObjectForIUnknown(pView) is not IFolderView fv) return null;
+            if (Marshal.GetObjectForIUnknown(pView) is not IFolderView folderView) return null;
+            fv = folderView;
+            if (fv is IFolderView2 fv2 && fv2.GetViewModeAndIconSize(out _, out int iconSzPx) == 0 && iconSzPx >= 16 && iconSzPx <= 256)
+            {
+                LastQueriedDesktopIconSizePx = iconSzPx;
+            }
 
             if (SHGetDesktopFolder(out desktopFolder) != 0 || desktopFolder == null)
                 return null;
@@ -177,7 +186,7 @@ public static class DesktopShellService
                     byte[] pidlBytes = CopyPidlToBytes(pidl);
                     if (pidlBytes.Length == 0) continue;
 
-                    string key = !string.IsNullOrEmpty(parsingName) ? parsingName : displayName;
+                    string key = BuildStableKey(fullPath, parsingName, pidlBytes);
                     var item = new DesktopShellItem
                     {
                         Key = key,
@@ -202,31 +211,36 @@ public static class DesktopShellService
         }
         catch (Exception ex)
         {
-            DebugLogger.Log("Shell", $"IFolderView COM reader unavailable ({ex.Message}), will fall back briefly.");
+            DebugLogger.Log("Shell", $"IFolderView COM reader unavailable ({ex.Message}); native desktop will remain visible (zero cross-process memory access).");
             return null;
         }
         finally
         {
+            // Marshal.GetObjectForIUnknown AddRefs the interface; we still own and must Release the raw out pointers.
+            if (fv != null) try { Marshal.ReleaseComObject(fv); } catch { }
+            if (pView != IntPtr.Zero) try { Marshal.Release(pView); } catch { }
+            if (sb != null) try { Marshal.ReleaseComObject(sb); } catch { }
+            if (pBrowser != IntPtr.Zero) try { Marshal.Release(pBrowser); } catch { }
             if (desktopFolder != null) try { Marshal.ReleaseComObject(desktopFolder); } catch { }
-            if (pView != IntPtr.Zero) Marshal.Release(pView);
-            if (pBrowser != IntPtr.Zero) Marshal.Release(pBrowser);
             if (dispObj != null && Marshal.IsComObject(dispObj)) try { Marshal.ReleaseComObject(dispObj); } catch { }
             if (swObj != null && Marshal.IsComObject(swObj)) try { Marshal.ReleaseComObject(swObj); } catch { }
         }
     }
 
-    public static List<DesktopShellItem> EnumerateDesktopItems()
+    public static List<DesktopShellItem> EnumerateDesktopItems() => TryEnumerateDesktopItems() ?? new List<DesktopShellItem>();
+
+    public static List<DesktopShellItem>? TryEnumerateDesktopItems()
     {
         var results = new List<DesktopShellItem>(192);
         if (SHGetDesktopFolder(out IShellFolder? desktop) != 0 || desktop == null)
         {
-            return results;
+            return null;
         }
 
         try
         {
             int hr = desktop.EnumObjects(IntPtr.Zero, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS, out IEnumIDList? enumList);
-            if (hr != 0 || enumList == null) return results;
+            if (hr != 0 || enumList == null) return null;
 
             try
             {
@@ -264,7 +278,7 @@ public static class DesktopShellService
                         byte[] pidlBytes = CopyPidlToBytes(pidl);
                         if (pidlBytes.Length == 0) continue;
 
-                        string key = !string.IsNullOrEmpty(parsingName) ? parsingName : displayName;
+                        string key = BuildStableKey(fullPath, parsingName, pidlBytes);
                         results.Add(new DesktopShellItem
                         {
                             Key = key,
@@ -291,6 +305,7 @@ public static class DesktopShellService
         catch (Exception ex)
         {
             DebugLogger.Log("Shell", $"EnumerateDesktopItems failed: {ex.Message}");
+            return null;
         }
         finally
         {
@@ -300,7 +315,80 @@ public static class DesktopShellService
         return results;
     }
 
-    public static bool OpenItem(DesktopShellItem item)
+    private static string BuildStableKey(string? fullPath, string parsingName, byte[] pidlBytes)
+    {
+        if (!string.IsNullOrEmpty(fullPath)) return fullPath;
+        if (!string.IsNullOrEmpty(parsingName)) return parsingName;
+        return "pidl:" + Convert.ToBase64String(pidlBytes);
+    }
+
+    private static volatile Thread? _staShellThread;
+    private static int _staShellThreadId;
+    private static readonly ConcurrentQueue<Action> StaWorkQueue = new();
+    private static readonly ManualResetEventSlim StaReady = new(false);
+    private const uint WmAppShellWork = Win32.WM_APP + 91;
+
+    /// <summary>
+    /// Runs Shell open/verb actions on a dedicated STA thread with a real GetMessage pump so DDE/COM association verbs,
+    /// UAC prompts and ShellExecuteEx dialogs work reliably without blocking the desktop UI thread.
+    /// </summary>
+    public static void QueueShellVerbOnStaThread(Action work)
+    {
+        EnsureShellStaThread();
+        StaWorkQueue.Enqueue(work);
+        int tid = Volatile.Read(ref _staShellThreadId);
+        if (tid != 0) Win32.PostThreadMessage((uint)tid, WmAppShellWork, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    private static void DrainStaWorkQueue()
+    {
+        while (StaWorkQueue.TryDequeue(out var job))
+        {
+            try { job(); } catch (Exception ex) { DebugLogger.Log("Shell", $"STA shell job failed: {ex.Message}"); }
+        }
+    }
+
+    private static void EnsureShellStaThread()
+    {
+        if (_staShellThread != null) return;
+        lock (StaWorkQueue)
+        {
+            if (_staShellThread != null) return;
+            var t = new Thread(() =>
+            {
+                // Force creation of the Win32 thread message queue BEFORE signaling StaReady,
+                // otherwise the very first PostThreadMessage can fail with ERROR_INVALID_THREAD_ID.
+                Win32.PeekMessage(out _, IntPtr.Zero, 0, 0, Win32.PM_NOREMOVE);
+                Volatile.Write(ref _staShellThreadId, (int)Win32.GetCurrentThreadId());
+                StaReady.Set();
+                DrainStaWorkQueue();
+                while (true)
+                {
+                    int r = Win32.GetMessage(out Win32.MSG msg, IntPtr.Zero, 0, 0);
+                    if (r <= 0) break;
+                    if (msg.message == WmAppShellWork)
+                    {
+                        DrainStaWorkQueue();
+                    }
+                    else
+                    {
+                        Win32.TranslateMessage(ref msg);
+                        Win32.DispatchMessage(ref msg);
+                    }
+                }
+            })
+            {
+                Name = "LooongWindow.ShellStaWorker",
+                IsBackground = true
+            };
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+            StaReady.Wait(2000);
+            _staShellThread = t;
+        }
+    }
+
+    public static bool OpenItem(DesktopShellItem item, IntPtr ownerHwnd = default)
     {
         IntPtr pidl = AllocPidlFromBytes(item.PidlBytes);
         if (pidl == IntPtr.Zero) return false;
@@ -311,6 +399,7 @@ public static class DesktopShellService
             {
                 cbSize = Marshal.SizeOf<SHELLEXECUTEINFO>(),
                 fMask = SEE_MASK_IDLIST,
+                hwnd = ownerHwnd,
                 lpIDList = pidl,
                 nShow = SW_SHOWNORMAL
             };
@@ -347,13 +436,16 @@ public static class DesktopShellService
         if (items.Count == 0) return;
         if (SHGetDesktopFolder(out IShellFolder? desktop) != 0 || desktop == null) return;
 
-        var pidls = new IntPtr[items.Count];
+        var pidlList = new List<IntPtr>(items.Count);
         try
         {
             for (int i = 0; i < items.Count; i++)
             {
-                pidls[i] = AllocPidlFromBytes(items[i].PidlBytes);
+                IntPtr p = AllocPidlFromBytes(items[i].PidlBytes);
+                if (p != IntPtr.Zero) pidlList.Add(p);
             }
+            if (pidlList.Count == 0) return;
+            IntPtr[] pidls = pidlList.ToArray();
 
             Guid iid = IID_IContextMenu;
             int hr = desktop.GetUIObjectOf(ownerHwnd, (uint)pidls.Length, pidls, ref iid, IntPtr.Zero, out object? cmObj);
@@ -387,7 +479,7 @@ public static class DesktopShellService
         }
         finally
         {
-            foreach (var p in pidls)
+            foreach (var p in pidlList)
             {
                 if (p != IntPtr.Zero) Marshal.FreeCoTaskMem(p);
             }
@@ -395,10 +487,33 @@ public static class DesktopShellService
         }
     }
 
+    public enum DesktopSortMode
+    {
+        Name = 0,
+        DateModified = 1,
+        ItemType = 2,
+        Size = 3
+    }
+
+    public enum DesktopIconSizePreset
+    {
+        Small = 0,
+        Medium = 1,
+        Large = 2
+    }
+
+    public sealed record BackgroundMenuCallbacks(
+        bool IsChinese,
+        DesktopIconSizePreset CurrentSizePreset,
+        Action<DesktopIconSizePreset> OnSetIconSize,
+        Action<DesktopSortMode> OnSort,
+        Action OnRefresh);
+
     public static void ShowBackgroundContextMenu(
         IntPtr ownerHwnd,
         Point screenPt,
-        Func<Func<int, IntPtr, IntPtr, (bool Handled, IntPtr Result)>, IDisposable> installMenuMsgHook)
+        Func<Func<int, IntPtr, IntPtr, (bool Handled, IntPtr Result)>, IDisposable> installMenuMsgHook,
+        BackgroundMenuCallbacks? canvasMenu = null)
     {
         if (SHGetDesktopFolder(out IShellFolder? desktop) != 0 || desktop == null) return;
 
@@ -424,7 +539,8 @@ public static class DesktopShellService
                     flags,
                     workingDir: desktopDir,
                     interceptRename: null,
-                    installMenuMsgHook);
+                    installMenuMsgHook,
+                    canvasMenu);
             }
             finally
             {
@@ -446,10 +562,16 @@ public static class DesktopShellService
         if (items.Count == 0) return;
         if (SHGetDesktopFolder(out IShellFolder? desktop) != 0 || desktop == null) return;
 
-        var pidls = new IntPtr[items.Count];
+        var pidlList = new List<IntPtr>(items.Count);
         try
         {
-            for (int i = 0; i < items.Count; i++) pidls[i] = AllocPidlFromBytes(items[i].PidlBytes);
+            for (int i = 0; i < items.Count; i++)
+            {
+                IntPtr p = AllocPidlFromBytes(items[i].PidlBytes);
+                if (p != IntPtr.Zero) pidlList.Add(p);
+            }
+            if (pidlList.Count == 0) return;
+            IntPtr[] pidls = pidlList.ToArray();
             Guid iid = IID_IContextMenu;
             if (desktop.GetUIObjectOf(ownerHwnd, (uint)pidls.Length, pidls, ref iid, IntPtr.Zero, out object? cmObj) != 0 || cmObj == null)
                 return;
@@ -479,7 +601,7 @@ public static class DesktopShellService
         }
         finally
         {
-            foreach (var p in pidls) if (p != IntPtr.Zero) Marshal.FreeCoTaskMem(p);
+            foreach (var p in pidlList) if (p != IntPtr.Zero) Marshal.FreeCoTaskMem(p);
             Marshal.ReleaseComObject(desktop);
         }
     }
@@ -526,10 +648,16 @@ public static class DesktopShellService
         if (items.Count == 0) return 0;
         if (SHGetDesktopFolder(out IShellFolder? desktop) != 0 || desktop == null) return 0;
 
-        var pidls = new IntPtr[items.Count];
+        var pidlList = new List<IntPtr>(items.Count);
         try
         {
-            for (int i = 0; i < items.Count; i++) pidls[i] = AllocPidlFromBytes(items[i].PidlBytes);
+            for (int i = 0; i < items.Count; i++)
+            {
+                IntPtr p = AllocPidlFromBytes(items[i].PidlBytes);
+                if (p != IntPtr.Zero) pidlList.Add(p);
+            }
+            if (pidlList.Count == 0) return 0;
+            IntPtr[] pidls = pidlList.ToArray();
             Guid iid = IID_IDataObject;
             int hr = desktop.GetUIObjectOf(ownerHwnd, (uint)pidls.Length, pidls, ref iid, IntPtr.Zero, out object? dataObj);
             if (hr != 0 || dataObj == null) return 0;
@@ -559,7 +687,7 @@ public static class DesktopShellService
         }
         finally
         {
-            foreach (var p in pidls) if (p != IntPtr.Zero) Marshal.FreeCoTaskMem(p);
+            foreach (var p in pidlList) if (p != IntPtr.Zero) Marshal.FreeCoTaskMem(p);
             Marshal.ReleaseComObject(desktop);
         }
     }
@@ -640,6 +768,20 @@ public static class DesktopShellService
                 {
                     item.DisplayName = newName;
                     item.EditingName = newName;
+                    if (!string.IsNullOrEmpty(item.FullPath))
+                    {
+                        string? dir = Path.GetDirectoryName(item.FullPath);
+                        if (!string.IsNullOrEmpty(dir))
+                        {
+                            string candidate = Path.Combine(dir, newName);
+                            if (File.Exists(candidate) || Directory.Exists(candidate))
+                            {
+                                item.FullPath = candidate;
+                                item.ParsingName = candidate;
+                                item.Key = candidate;
+                            }
+                        }
+                    }
                 }
                 return true;
             }
@@ -659,16 +801,47 @@ public static class DesktopShellService
     }
 
     /// <summary>
-    /// Renders a high-DPI native Shell thumbnail/icon + Segoe UI drop-shadow label into premultiplied 32bpp BGRA
-    /// for newly created or renamed files when PrintWindow capture isn't available.
+    /// Physical icon size (in monitor pixels) reported by Explorer's desktop IFolderView2::GetViewModeAndIconSize
+    /// (Explorer is PerMonitorV2-aware, so this value is ALREADY DPI-scaled, e.g. 60/81/96/120).
     /// </summary>
-    public static byte[]? RenderFallbackSpriteBgra(DesktopShellItem item, int width, int height, uint dpi)
+    public static int LastQueriedDesktopIconSizePx { get; private set; }
+
+    /// <summary>
+    /// Returns the native desktop icon title font family from SPI_GETICONTITLELOGFONT (e.g. "Microsoft YaHei UI" on zh-CN Win11).
+    /// </summary>
+    public static string GetDesktopIconTitleFontName(uint dpi)
+    {
+        if (dpi == 0) dpi = 96;
+        var lf = new LOGFONTW();
+        if (SystemParametersInfoForDpi(SPI_GETICONTITLELOGFONT, (uint)Marshal.SizeOf<LOGFONTW>(), ref lf, 0, dpi) &&
+            !string.IsNullOrWhiteSpace(lf.lfFaceName))
+        {
+            return lf.lfFaceName;
+        }
+        return "Segoe UI";
+    }
+
+    /// <summary>
+    /// Renders a high-DPI native Shell thumbnail/icon + genuine Windows 11 UxTheme DrawThemeTextEx label into premultiplied
+    /// 32bpp BGRA using SPI_GETICONTITLELOGFONT (exact native font, ClearType/DirectWrite sharpness, shadow, and 2-line wrap).
+    /// </summary>
+    public static unsafe byte[]? RenderFallbackSpriteBgra(DesktopShellItem item, int width, int height, uint dpi, int desktopIconSizePx = 0)
     {
         if (width <= 16 || height <= 16) return null;
+        if (dpi == 0) dpi = 96;
 
         IntPtr hBitmap = IntPtr.Zero;
         IntPtr pidl = AllocPidlFromBytes(item.PidlBytes);
-        int iconSize = Math.Clamp((int)Math.Round(48.0 * dpi / 96.0), 32, 96);
+        int defaultIconSize = LastQueriedDesktopIconSizePx > 0
+            ? LastQueriedDesktopIconSizePx
+            : (int)Math.Round(48.0 * dpi / 96.0);
+        int maxIconW = Math.Max(24, width - 4);
+        int iconSize = Math.Clamp(desktopIconSizePx > 0 ? desktopIconSizePx : defaultIconSize, 24, Math.Min(256, maxIconW));
+
+        IntPtr memDc = IntPtr.Zero;
+        IntPtr dib = IntPtr.Zero;
+        IntPtr oldObj = IntPtr.Zero;
+        IntPtr dibBits = IntPtr.Zero;
 
         try
         {
@@ -680,7 +853,7 @@ public static class DesktopShellService
                     try
                     {
                         var sz = new SIZE { cx = iconSize, cy = iconSize };
-                        // 0x00000000 = SIIGBF_RESIZETOFIT (uses real thumbnails for images/videos, icons for shortcuts!)
+                        // 0x00000000 = SIIGBF_RESIZETOFIT (real thumbnails for images/videos, crisp icons for apps/shortcuts)
                         if (factory.GetImage(sz, 0x00, out hBitmap) != 0)
                         {
                             factory.GetImage(sz, 0x04 /* SIIGBF_ICONONLY */, out hBitmap);
@@ -693,29 +866,64 @@ public static class DesktopShellService
                 }
             }
 
-            using var canvas = new Bitmap(width, height, PixelFormat.Format32bppPArgb);
-            using (var g = Graphics.FromImage(canvas))
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-                g.Clear(Color.Transparent);
+            // Create a 32bpp top-down DIB section so both GDI+ thumbnail drawing and native Win32 DrawThemeTextEx
+            // render directly into the same premultiplied BGRA surface with full alpha fidelity.
+            var bmi = new Win32.BITMAPINFO();
+            bmi.bmiHeader.biSize = (uint)Marshal.SizeOf<Win32.BITMAPINFOHEADER>();
+            bmi.bmiHeader.biWidth = width;
+            bmi.bmiHeader.biHeight = -height;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
 
-                int topPad = Math.Max(4, (int)Math.Round(6.0 * dpi / 96.0));
-                if (hBitmap != IntPtr.Zero)
+            memDc = Win32.CreateCompatibleDC(IntPtr.Zero);
+            dib = Win32.CreateDIBSection(memDc, ref bmi, 0, out dibBits, IntPtr.Zero, 0);
+            if (memDc == IntPtr.Zero || dib == IntPtr.Zero || dibBits == IntPtr.Zero) return null;
+            oldObj = Win32.SelectObject(memDc, dib);
+            NativeMemory.Clear((void*)dibBits, (nuint)width * (nuint)height * 4u);
+
+            int topPad = Math.Max(2, (int)Math.Round(3.0 * dpi / 96.0));
+            if (hBitmap != IntPtr.Zero)
+            {
+                using var iconBmp = HBitmapToAlphaBitmap(hBitmap);
+                if (iconBmp != null && iconBmp.Width > 0 && iconBmp.Height > 0)
                 {
-                    using var iconBmp = HBitmapToAlphaBitmap(hBitmap);
-                    if (iconBmp != null)
+                    using var surface = new Bitmap(width, height, width * 4, PixelFormat.Format32bppPArgb, dibBits);
+                    using var g = Graphics.FromImage(surface);
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+
+                    // Aspect-preserving fit & bottom-aligned inside the iconSize×iconSize slot (matches Win11 Explorer!).
+                    double scale = Math.Min(iconSize / (double)iconBmp.Width, iconSize / (double)iconBmp.Height);
+                    if (scale > 1.0) scale = 1.0;
+                    int drawW = Math.Max(1, (int)Math.Round(iconBmp.Width * scale));
+                    int drawH = Math.Max(1, (int)Math.Round(iconBmp.Height * scale));
+                    int ix = (width - drawW) / 2;
+                    int iy = topPad + (iconSize - drawH);
+                    g.DrawImage(iconBmp, ix, iy, drawW, drawH);
+
+                    // Draw genuine Windows 11 shortcut arrow overlay for .lnk / .url shortcuts
+                    if (!string.IsNullOrEmpty(item.FullPath) &&
+                        (item.FullPath.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) ||
+                         item.FullPath.EndsWith(".url", StringComparison.OrdinalIgnoreCase)))
                     {
-                        int drawW = Math.Min(iconSize, iconBmp.Width);
-                        int drawH = Math.Min(iconSize, iconBmp.Height);
-                        int ix = (width - drawW) / 2;
-                        g.DrawImage(iconBmp, ix, topPad, drawW, drawH);
+                        DrawShortcutOverlayBadge(g, ix, iy, drawW, drawH, iconSize);
                     }
                 }
+            }
 
+            int labelGap = Math.Max(3, (int)Math.Round(4.0 * dpi / 96.0));
+            int textTop = topPad + iconSize + labelGap;
+
+            bool drewNativeText = TryDrawNativeThemeLabel(dibBits, item.DisplayName, width, height, textTop, dpi);
+            if (!drewNativeText)
+            {
+                // Fallback if UxTheme is unavailable (e.g. high-contrast / headless session).
+                using var surface = new Bitmap(width, height, width * 4, PixelFormat.Format32bppPArgb, dibBits);
+                using var g = Graphics.FromImage(surface);
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
                 float fontPx = (float)(12.0 * dpi / 96.0);
-                using var font = new Font("Segoe UI", fontPx, FontStyle.Regular, GraphicsUnit.Pixel);
+                using var font = new Font(GetDesktopIconTitleFontName(dpi), fontPx, FontStyle.Regular, GraphicsUnit.Pixel);
                 using var sf = new StringFormat
                 {
                     Alignment = StringAlignment.Center,
@@ -723,34 +931,19 @@ public static class DesktopShellService
                     Trimming = StringTrimming.EllipsisCharacter,
                     FormatFlags = StringFormatFlags.LineLimit
                 };
-
-                int textTop = topPad + iconSize + Math.Max(4, (int)Math.Round(5.0 * dpi / 96.0));
-                var textRect = new RectangleF(4, textTop, width - 8, Math.Max(16, height - textTop - 2));
-
-                // Soft dark shadow (matches Windows 11 desktop label shadow)
-                using var shadowBrush = new SolidBrush(Color.FromArgb(195, 0, 0, 0));
-                g.DrawString(item.DisplayName, font, shadowBrush, new RectangleF(textRect.X + 1, textRect.Y + 1, textRect.Width, textRect.Height), sf);
-                g.DrawString(item.DisplayName, font, shadowBrush, new RectangleF(textRect.X, textRect.Y + 1.5f, textRect.Width, textRect.Height), sf);
-
+                float lineH = font.GetHeight(g);
+                float maxTextH = Math.Min(Math.Max(lineH + 2f, height - textTop - 1f), lineH * 2.15f + 2f);
+                var textRect = new RectangleF(1, textTop, Math.Max(8, width - 2), Math.Max(16f, maxTextH));
+                using var shadowMain = new SolidBrush(Color.FromArgb(200, 0, 0, 0));
+                g.DrawString(item.DisplayName, font, shadowMain, new RectangleF(textRect.X, textRect.Y + 1.0f, textRect.Width, textRect.Height), sf);
                 using var textBrush = new SolidBrush(Color.White);
                 g.DrawString(item.DisplayName, font, textBrush, textRect, sf);
             }
 
-            var bits = canvas.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
-            try
-            {
-                byte[] buffer = new byte[width * height * 4];
-                int rowBytes = width * 4;
-                for (int y = 0; y < height; y++)
-                {
-                    Marshal.Copy(IntPtr.Add(bits.Scan0, y * bits.Stride), buffer, y * rowBytes, rowBytes);
-                }
-                return buffer;
-            }
-            finally
-            {
-                canvas.UnlockBits(bits);
-            }
+            Win32.GdiFlush();
+            byte[] buffer = new byte[width * height * 4];
+            Marshal.Copy(dibBits, buffer, 0, buffer.Length);
+            return buffer;
         }
         catch (Exception ex)
         {
@@ -759,10 +952,194 @@ public static class DesktopShellService
         }
         finally
         {
+            if (memDc != IntPtr.Zero)
+            {
+                if (oldObj != IntPtr.Zero) Win32.SelectObject(memDc, oldObj);
+                if (dib != IntPtr.Zero) DeleteObject(dib);
+                Win32.DeleteDC(memDc);
+            }
             if (hBitmap != IntPtr.Zero) DeleteObject(hBitmap);
             if (pidl != IntPtr.Zero) Marshal.FreeCoTaskMem(pidl);
         }
     }
+
+    private static void DrawShortcutOverlayBadge(Graphics g, int ix, int iy, int drawW, int drawH, int iconSize)
+    {
+        var sii = new SHSTOCKICONINFO { cbSize = (uint)Marshal.SizeOf<SHSTOCKICONINFO>() };
+        if (SHGetStockIconInfo(SIID_LINK, SHGSI_ICON | SHGSI_LARGEICON, ref sii) != 0 || sii.hIcon == IntPtr.Zero)
+            return;
+        try
+        {
+            using var icon = Icon.FromHandle(sii.hIcon);
+            using var badgeBmp = icon.ToBitmap();
+            int badgeSize = Math.Clamp((int)Math.Round(iconSize * 0.42), 14, 48);
+            int bx = ix;
+            int by = iy + drawH - badgeSize;
+            g.DrawImage(badgeBmp, bx, by, badgeSize, badgeSize);
+        }
+        catch { }
+        finally
+        {
+            DestroyIcon(sii.hIcon);
+        }
+    }
+
+    private static unsafe bool TryDrawNativeThemeLabel(IntPtr dstDibBits, string text, int width, int height, int textTop, uint dpi)
+    {
+        if (string.IsNullOrEmpty(text) || textTop >= height - 4) return true;
+
+        IntPtr hTheme = OpenThemeData(IntPtr.Zero, "Explorer::ListView");
+        if (hTheme == IntPtr.Zero) hTheme = OpenThemeData(IntPtr.Zero, "Window");
+        if (hTheme == IntPtr.Zero) return false;
+
+        int padTop = 2;
+        int dstStartY = Math.Max(0, textTop - padTop);
+        int labelH = height - dstStartY;
+        if (labelH <= 8)
+        {
+            CloseThemeData(hTheme);
+            return false;
+        }
+
+        IntPtr textDc = IntPtr.Zero;
+        IntPtr textDib = IntPtr.Zero;
+        IntPtr oldBmp = IntPtr.Zero;
+        IntPtr hFont = IntPtr.Zero;
+        IntPtr oldFont = IntPtr.Zero;
+        try
+        {
+            var bmi = new Win32.BITMAPINFO();
+            bmi.bmiHeader.biSize = (uint)Marshal.SizeOf<Win32.BITMAPINFOHEADER>();
+            bmi.bmiHeader.biWidth = width;
+            bmi.bmiHeader.biHeight = -labelH;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+
+            textDc = Win32.CreateCompatibleDC(IntPtr.Zero);
+            textDib = Win32.CreateDIBSection(textDc, ref bmi, 0, out IntPtr textBits, IntPtr.Zero, 0);
+            if (textDc == IntPtr.Zero || textDib == IntPtr.Zero || textBits == IntPtr.Zero) return false;
+            oldBmp = Win32.SelectObject(textDc, textDib);
+            NativeMemory.Clear((void*)textBits, (nuint)width * (nuint)labelH * 4u);
+
+            var lf = new LOGFONTW();
+            if (!SystemParametersInfoForDpi(SPI_GETICONTITLELOGFONT, (uint)Marshal.SizeOf<LOGFONTW>(), ref lf, 0, dpi) ||
+                string.IsNullOrWhiteSpace(lf.lfFaceName))
+            {
+                lf.lfHeight = -(int)Math.Round(12.0 * dpi / 96.0);
+                lf.lfWeight = 400;
+                lf.lfFaceName = "Microsoft YaHei UI";
+            }
+            hFont = CreateFontIndirectW(ref lf);
+            if (hFont == IntPtr.Zero) return false;
+            oldFont = Win32.SelectObject(textDc, hFont);
+
+            int fontPx = Math.Max(10, Math.Abs(lf.lfHeight));
+            int twoLinesH = (int)Math.Ceiling(fontPx * 2.55) + 4;
+            int localTop = textTop - dstStartY;
+            int localBottom = Math.Min(labelH - 2, localTop + twoLinesH);
+            var rc = new Win32.RECT { Left = 3, Top = localTop, Right = Math.Max(10, width - 3), Bottom = Math.Max(localTop + fontPx + 4, localBottom) };
+
+            // Omit DT_EDITCONTROL so unspaced ASCII filenames stay 1-line with '...' while CJK/spaced names wrap to 2 lines (matches Win11 SysListView32).
+            const uint dtFlags = DT_CENTER | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX;
+            var opts = new DTTOPTS
+            {
+                dwSize = Marshal.SizeOf<DTTOPTS>(),
+                dwFlags = DTT_COMPOSITED | DTT_TEXTCOLOR,
+                crText = 0x00FFFFFF
+            };
+
+            int hr = DrawThemeTextEx(hTheme, textDc, 0, 0, text, -1, dtFlags, ref rc, ref opts);
+            if (hr != 0) return false;
+            Win32.GdiFlush();
+
+            // Composite comctl32 DrawShadowText-equivalent 5x5 Gaussian dark halo (shifted +1px Y) under crisp white glyphs.
+            // Kernel weights: [1, 4, 6, 4, 1] x [1, 4, 6, 4, 1] (sum = 256).
+            ReadOnlySpan<int> k = stackalloc int[5] { 1, 4, 6, 4, 1 };
+            byte* src = (byte*)textBits;
+            byte* dst = (byte*)dstDibBits;
+            int stride = width * 4;
+
+            // Separable 5-tap horizontal then vertical blur on alpha channel
+            byte[] horiz = new byte[width * labelH];
+            for (int y = 0; y < labelH; y++)
+            {
+                int rowOff = y * stride;
+                int hRow = y * width;
+                for (int x = 0; x < width; x++)
+                {
+                    int acc = 0;
+                    for (int dx = -2; dx <= 2; dx++)
+                    {
+                        int sx = x + dx;
+                        if ((uint)sx < (uint)width)
+                        {
+                            acc += src[rowOff + sx * 4 + 3] * k[dx + 2];
+                        }
+                    }
+                    horiz[hRow + x] = (byte)((acc + 8) >> 4);
+                }
+            }
+
+            for (int y = 0; y < labelH; y++)
+            {
+                int srcRow = y * stride;
+                int dstRow = (dstStartY + y) * stride;
+                for (int x = 0; x < width; x++)
+                {
+                    // Shift shadow +1px down (sample source at y - 1)
+                    int syCenter = y - 1;
+                    int acc = 0;
+                    for (int dy = -2; dy <= 2; dy++)
+                    {
+                        int sy = syCenter + dy;
+                        if ((uint)sy < (uint)labelH)
+                        {
+                            acc += horiz[sy * width + x] * k[dy + 2];
+                        }
+                    }
+                    int blurA = (acc + 8) >> 4;
+                    int shadowA = Math.Min(235, (blurA * 230) >> 7);
+
+                    int sp = srcRow + x * 4;
+                    int tb = src[sp];
+                    int tg = src[sp + 1];
+                    int tr = src[sp + 2];
+                    int ta = src[sp + 3];
+
+                    int outA = ta + ((shadowA * (255 - ta) + 127) / 255);
+                    if (outA == 0) continue;
+
+                    // Porter-Duff Source-Over onto destination DIB (in case shadow touches icon bottom edge)
+                    int dp = dstRow + x * 4;
+                    int invOut = 255 - outA;
+                    dst[dp] = (byte)Math.Min(255, tb + ((dst[dp] * invOut + 127) / 255));
+                    dst[dp + 1] = (byte)Math.Min(255, tg + ((dst[dp + 1] * invOut + 127) / 255));
+                    dst[dp + 2] = (byte)Math.Min(255, tr + ((dst[dp + 2] * invOut + 127) / 255));
+                    dst[dp + 3] = (byte)Math.Min(255, outA + ((dst[dp + 3] * invOut + 127) / 255));
+                }
+            }
+
+            return true;
+        }
+        finally
+        {
+            if (oldFont != IntPtr.Zero && textDc != IntPtr.Zero) Win32.SelectObject(textDc, oldFont);
+            if (hFont != IntPtr.Zero) DeleteObject(hFont);
+            if (oldBmp != IntPtr.Zero && textDc != IntPtr.Zero) Win32.SelectObject(textDc, oldBmp);
+            if (textDib != IntPtr.Zero) DeleteObject(textDib);
+            if (textDc != IntPtr.Zero) Win32.DeleteDC(textDc);
+            CloseThemeData(hTheme);
+        }
+    }
+
+    private const uint CmdCanvasViewLarge = 0x7F01;
+    private const uint CmdCanvasViewMedium = 0x7F02;
+    private const uint CmdCanvasViewSmall = 0x7F03;
+    private const uint CmdCanvasSortName = 0x7F04;
+    private const uint CmdCanvasSortDate = 0x7F05;
+    private const uint CmdCanvasSortType = 0x7F06;
+    private const uint CmdCanvasSortSize = 0x7F07;
+    private const uint CmdCanvasRefresh = 0x7F08;
 
     private static void TrackAndInvokeContextMenu(
         IntPtr ownerHwnd,
@@ -771,7 +1148,8 @@ public static class DesktopShellService
         uint queryFlags,
         string? workingDir,
         Action? interceptRename,
-        Func<Func<int, IntPtr, IntPtr, (bool Handled, IntPtr Result)>, IDisposable> installMenuMsgHook)
+        Func<Func<int, IntPtr, IntPtr, (bool Handled, IntPtr Result)>, IDisposable> installMenuMsgHook,
+        BackgroundMenuCallbacks? canvasMenu = null)
     {
         IntPtr hMenu = CreatePopupMenu();
         if (hMenu == IntPtr.Zero) return;
@@ -781,7 +1159,43 @@ public static class DesktopShellService
 
         try
         {
-            cm.QueryContextMenu(hMenu, 0, 1, 0x7FFF, queryFlags);
+            cm.QueryContextMenu(hMenu, 0, 1, 0x7E00, queryFlags);
+
+            if (canvasMenu != null)
+            {
+                bool zh = canvasMenu.IsChinese;
+                IntPtr hViewSub = CreatePopupMenu();
+                if (hViewSub != IntPtr.Zero)
+                {
+                    AppendMenuW(hViewSub, MF_STRING, CmdCanvasViewLarge, zh ? "大图标(&R)" : "&Large icons");
+                    AppendMenuW(hViewSub, MF_STRING, CmdCanvasViewMedium, zh ? "中等图标(&M)" : "&Medium icons");
+                    AppendMenuW(hViewSub, MF_STRING, CmdCanvasViewSmall, zh ? "小图标(&N)" : "S&mall icons");
+                    uint checkedId = canvasMenu.CurrentSizePreset switch
+                    {
+                        DesktopIconSizePreset.Large => CmdCanvasViewLarge,
+                        DesktopIconSizePreset.Small => CmdCanvasViewSmall,
+                        _ => CmdCanvasViewMedium
+                    };
+                    CheckMenuRadioItem(hViewSub, CmdCanvasViewLarge, CmdCanvasViewSmall, checkedId, MF_BYCOMMAND);
+                }
+
+                IntPtr hSortSub = CreatePopupMenu();
+                if (hSortSub != IntPtr.Zero)
+                {
+                    AppendMenuW(hSortSub, MF_STRING, CmdCanvasSortName, zh ? "名称(&N)" : "&Name");
+                    AppendMenuW(hSortSub, MF_STRING, CmdCanvasSortSize, zh ? "大小(&S)" : "&Size");
+                    AppendMenuW(hSortSub, MF_STRING, CmdCanvasSortType, zh ? "项目类型(&I)" : "&Item type");
+                    AppendMenuW(hSortSub, MF_STRING, CmdCanvasSortDate, zh ? "修改日期(&D)" : "&Date modified");
+                }
+
+                uint pos = 0;
+                if (hViewSub != IntPtr.Zero)
+                    InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_POPUP, (nuint)hViewSub.ToInt64(), zh ? "查看(&V)" : "&View");
+                if (hSortSub != IntPtr.Zero)
+                    InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_POPUP, (nuint)hSortSub.ToInt64(), zh ? "排序方式(&O)" : "S&ort by");
+                InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, CmdCanvasRefresh, zh ? "刷新(&E)\tF5" : "R&efresh\tF5");
+                InsertMenuW(hMenu, pos, MF_BYPOSITION | MF_SEPARATOR, 0, null);
+            }
 
             uint cmd;
             using (installMenuMsgHook((msg, wParam, lParam) =>
@@ -809,6 +1223,22 @@ public static class DesktopShellService
                 SetForegroundWindow(ownerHwnd);
                 cmd = TrackPopupMenuEx(hMenu, TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD, screenPt.X, screenPt.Y, ownerHwnd, IntPtr.Zero);
                 PostMessage(ownerHwnd, 0x0000 /* WM_NULL */, IntPtr.Zero, IntPtr.Zero);
+            }
+
+            if (canvasMenu != null && cmd >= CmdCanvasViewLarge && cmd <= CmdCanvasRefresh)
+            {
+                switch (cmd)
+                {
+                    case CmdCanvasViewLarge: canvasMenu.OnSetIconSize(DesktopIconSizePreset.Large); break;
+                    case CmdCanvasViewMedium: canvasMenu.OnSetIconSize(DesktopIconSizePreset.Medium); break;
+                    case CmdCanvasViewSmall: canvasMenu.OnSetIconSize(DesktopIconSizePreset.Small); break;
+                    case CmdCanvasSortName: canvasMenu.OnSort(DesktopSortMode.Name); break;
+                    case CmdCanvasSortDate: canvasMenu.OnSort(DesktopSortMode.DateModified); break;
+                    case CmdCanvasSortType: canvasMenu.OnSort(DesktopSortMode.ItemType); break;
+                    case CmdCanvasSortSize: canvasMenu.OnSort(DesktopSortMode.Size); break;
+                    case CmdCanvasRefresh: canvasMenu.OnRefresh(); break;
+                }
+                return;
             }
 
             if (cmd >= 1)
@@ -996,7 +1426,8 @@ public static class DesktopShellService
     [StructLayout(LayoutKind.Sequential)]
     private struct SIZE { public int cx; public int cy; }
 
-    [StructLayout(LayoutKind.Explicit, Size = 264)]
+    // x64 STRRET = uint uType (0..3) + 4B pad + union { LPWSTR pOleStr / UINT uOffset / char cStr[260] } = 272 bytes.
+    [StructLayout(LayoutKind.Explicit, Size = 272)]
     private struct STRRET
     {
         [FieldOffset(0)] public uint uType;
@@ -1158,8 +1589,137 @@ public static class DesktopShellService
         [PreserveSig] int SelectAndPositionItems(uint cidl, IntPtr apidl, IntPtr apt, uint dwFlags);
     }
 
+    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("1af3a467-214f-4298-908e-06b03e0b39f9")]
+    private interface IFolderView2
+    {
+        [PreserveSig] int GetCurrentViewMode(out uint pViewMode);
+        [PreserveSig] int SetCurrentViewMode(uint viewMode);
+        [PreserveSig] int GetFolder(ref Guid riid, out IntPtr ppv);
+        [PreserveSig] int Item(int iItemIndex, out IntPtr ppidl);
+        [PreserveSig] int ItemCount(uint uFlags, out int pcItems);
+        [PreserveSig] int Items(uint uFlags, ref Guid riid, out IntPtr ppv);
+        [PreserveSig] int GetSelectionMarkedItem(out int piItem);
+        [PreserveSig] int GetFocusedItem(out int piItem);
+        [PreserveSig] int GetItemPosition(IntPtr pidl, out POINT ppt);
+        [PreserveSig] int GetSpacing(out POINT ppt);
+        [PreserveSig] int GetDefaultSpacing(out POINT ppt);
+        [PreserveSig] int GetAutoArrange();
+        [PreserveSig] int SelectItem(int iItem, uint dwFlags);
+        [PreserveSig] int SelectAndPositionItems(uint cidl, IntPtr apidl, IntPtr apt, uint dwFlags);
+        [PreserveSig] int SetGroupBy(IntPtr key, bool fAscending);
+        [PreserveSig] int GetGroupBy(IntPtr pkey, out bool pfAscending);
+        [PreserveSig] int SetViewProperty(IntPtr pidl, IntPtr propkey, IntPtr propvar);
+        [PreserveSig] int GetViewProperty(IntPtr pidl, IntPtr propkey, IntPtr ppropvar);
+        [PreserveSig] int SetTileViewProperties(IntPtr pidl, [MarshalAs(UnmanagedType.LPWStr)] string pszPropList);
+        [PreserveSig] int SetExtendedTileViewProperties(IntPtr pidl, [MarshalAs(UnmanagedType.LPWStr)] string pszPropList);
+        [PreserveSig] int SetText(int iType, [MarshalAs(UnmanagedType.LPWStr)] string pwszText);
+        [PreserveSig] int SetCurrentFolderFlags(uint dwMask, uint dwFlags);
+        [PreserveSig] int GetCurrentFolderFlags(out uint pdwFlags);
+        [PreserveSig] int GetSortColumnCount(out int pcColumns);
+        [PreserveSig] int SetSortColumns(IntPtr rgSortColumns, int cColumns);
+        [PreserveSig] int GetSortColumns(IntPtr rgSortColumns, int cColumns);
+        [PreserveSig] int GetItem(int iItem, ref Guid riid, out IntPtr ppv);
+        [PreserveSig] int GetVisibleItem(int iStart, bool fPrevious, out int piItem);
+        [PreserveSig] int GetSelectedItem(int iStart, out int piItem);
+        [PreserveSig] int GetSelection(bool fNoneImpliesFolder, out IntPtr ppsia);
+        [PreserveSig] int GetSelectionState(IntPtr pidl, out uint pdwFlags);
+        [PreserveSig] int InvokeVerbOnSelection([MarshalAs(UnmanagedType.LPWStr)] string? pszVerb);
+        [PreserveSig] int SetViewModeAndIconSize(int uViewMode, int iImageSize);
+        [PreserveSig] int GetViewModeAndIconSize(out int puViewMode, out int piImageSize);
+    }
+
+    private const uint SPI_GETICONTITLELOGFONT = 0x001F;
+    private const uint DTT_TEXTCOLOR = 1 << 0;
+    private const uint DTT_SHADOWCOLOR = 1 << 2;
+    private const uint DTT_SHADOWTYPE = 1 << 4;
+    private const uint DTT_SHADOWOFFSET = 1 << 5;
+    private const uint DTT_COMPOSITED = 1 << 13;
+    private const int TST_CONTINUOUS = 2;
+    private const uint DT_TOP = 0x00000000;
+    private const uint DT_CENTER = 0x00000001;
+    private const uint DT_WORDBREAK = 0x00000010;
+    private const uint DT_NOPREFIX = 0x00000800;
+    private const uint DT_EDITCONTROL = 0x00002000;
+    private const uint DT_END_ELLIPSIS = 0x00008000;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct LOGFONTW
+    {
+        public int lfHeight;
+        public int lfWidth;
+        public int lfEscapement;
+        public int lfOrientation;
+        public int lfWeight;
+        public byte lfItalic;
+        public byte lfUnderline;
+        public byte lfStrikeOut;
+        public byte lfCharSet;
+        public byte lfOutPrecision;
+        public byte lfClipPrecision;
+        public byte lfQuality;
+        public byte lfPitchAndFamily;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string lfFaceName;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DTTOPTS
+    {
+        public int dwSize;
+        public uint dwFlags;
+        public uint crText;
+        public uint crBorder;
+        public uint crShadow;
+        public int iTextShadowType;
+        public POINT ptShadowOffset;
+        public int iBorderSize;
+        public int iFontPropId;
+        public int iColorPropId;
+        public int iStateId;
+        [MarshalAs(UnmanagedType.Bool)] public bool fApplyOverlay;
+        public int iGlowSize;
+        public IntPtr pfnDrawTextCallback;
+        public IntPtr lParam;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool SystemParametersInfoForDpi(uint uiAction, uint uiParam, ref LOGFONTW pvParam, uint fWinIni, uint dpi);
+
+    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateFontIndirectW(ref LOGFONTW lplf);
+
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr OpenThemeData(IntPtr hwnd, string pszClassList);
+
+    [DllImport("uxtheme.dll")]
+    private static extern int CloseThemeData(IntPtr hTheme);
+
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    private static extern int DrawThemeTextEx(IntPtr hTheme, IntPtr hdc, int iPartId, int iStateId, string pszText, int cchText, uint dwTextFlags, ref Win32.RECT pRect, ref DTTOPTS pOptions);
+
     [DllImport("user32.dll")]
     private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    private const uint SIID_LINK = 29;
+    private const uint SHGSI_ICON = 0x000000100;
+    private const uint SHGSI_LARGEICON = 0x000000000;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct SHSTOCKICONINFO
+    {
+        public uint cbSize;
+        public IntPtr hIcon;
+        public int iSysImageIndex;
+        public int iIcon;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szPath;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHGetStockIconInfo(uint siid, uint uFlags, ref SHSTOCKICONINFO psii);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
 
     [DllImport("shell32.dll")]
     private static extern int SHGetDesktopFolder(out IShellFolder? ppshf);
@@ -1182,8 +1742,23 @@ public static class DesktopShellService
     [DllImport("shell32.dll")]
     private static extern int SHCreateItemFromIDList(IntPtr pidl, ref Guid riid, out IShellItemImageFactory? ppv);
 
+    private const uint MF_STRING = 0x00000000;
+    private const uint MF_POPUP = 0x00000010;
+    private const uint MF_BYCOMMAND = 0x00000000;
+    private const uint MF_BYPOSITION = 0x00000400;
+    private const uint MF_SEPARATOR = 0x00000800;
+
     [DllImport("user32.dll")]
     private static extern IntPtr CreatePopupMenu();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool AppendMenuW(IntPtr hMenu, uint uFlags, nuint uIDNewItem, string? lpNewItem);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool InsertMenuW(IntPtr hMenu, uint uPosition, uint uFlags, nuint uIDNewItem, string? lpNewItem);
+
+    [DllImport("user32.dll")]
+    private static extern bool CheckMenuRadioItem(IntPtr hmenu, uint first, uint last, uint check, uint flags);
 
     [DllImport("user32.dll")]
     private static extern bool DestroyMenu(IntPtr hMenu);

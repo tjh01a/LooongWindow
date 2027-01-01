@@ -27,9 +27,9 @@ public sealed class VirtualSpaceEngine : IDisposable
     private int _detectedRefreshHz = 60;
     private double _emaIntervalMs;
 
-    private int _screenWidth;
-    private int _screenMultiplier;
-    private BoundaryMode _boundaryMode;
+    private volatile int _screenWidth;
+    private volatile int _screenMultiplier;
+    private volatile BoundaryMode _boundaryMode;
     private double _stepPixelsPerNotch;
     private double _stiffness;    // Natural angular frequency ω (rad/s)
     private double _dampingRatio; // ζ: <1.0 = silky Q-elastic overshoot, 1.0 = critically damped
@@ -51,6 +51,24 @@ public sealed class VirtualSpaceEngine : IDisposable
 
     public event Action<double>? FrameTick;
     public event Action<double>? AnimationSettled;
+
+    // UltraSmooth external VBlank conductor support:
+    // When ExternalDriveMode is true, the engine's internal thread sleeps on _wakeEvent and a dedicated
+    // VBlank-locked conductor drives AdvanceExternal(dt) so physics, window moves and GPU rendering share one clock.
+    public volatile bool ExternalDriveMode;
+    public event Action? StateChanged;
+
+    public void RecordExternalInterval(double ms) => RecordInterval(ms);
+
+    public void RaiseAnimationSettledExternal(double viewportX)
+    {
+        try { AnimationSettled?.Invoke(viewportX); } catch { }
+    }
+
+    public void RaiseFrameTickExternal(double viewportX)
+    {
+        try { FrameTick?.Invoke(viewportX); } catch { }
+    }
 
     public int ScreenWidth
     {
@@ -83,12 +101,17 @@ public sealed class VirtualSpaceEngine : IDisposable
         {
             lock (_stateLock)
             {
-                return NormalizeViewport(_unwrappedCurrentX, _screenWidth, _screenMultiplier, _boundaryMode);
+                return (int)Math.Round(NormalizeViewport(_unwrappedCurrentX, _screenWidth, _screenMultiplier, _boundaryMode));
             }
         }
     }
 
     public bool IsAnimating => _isAnimating;
+
+    public double LastVelocityX
+    {
+        get { lock (_stateLock) return _velocityX; }
+    }
 
     public VirtualSpaceEngine(int screenWidth, int refreshRateHz, AppSettings settings)
     {
@@ -126,6 +149,7 @@ public sealed class VirtualSpaceEngine : IDisposable
                 _unwrappedCurrentX = Math.Clamp(_unwrappedCurrentX, -half, half);
             }
         }
+        StateChanged?.Invoke();
     }
 
     public void UpdateScreenWidth(int screenWidth, int refreshRateHz = 0)
@@ -141,6 +165,7 @@ public sealed class VirtualSpaceEngine : IDisposable
                 DebugLogger.Telemetry.TargetVsyncMs = _targetVsyncMs;
             }
         }
+        StateChanged?.Invoke();
     }
 
     public void AddWheelImpulse(int wheelDelta)
@@ -177,13 +202,17 @@ public sealed class VirtualSpaceEngine : IDisposable
             }
 
             _isGliding = false;
+            _inLanding = false;
+            _crossCount = 0;
+            _prevXRel = 0;
             _impulseGeneration++;
             _isAnimating = true;
             DebugLogger.Telemetry.TargetX = NormalizeViewport(_unwrappedTargetX, _screenWidth, _screenMultiplier, _boundaryMode);
             DebugLogger.Telemetry.IsAnimating = true;
         }
 
-        _wakeEvent.Set();
+        if (!ExternalDriveMode) _wakeEvent.Set();
+        StateChanged?.Invoke();
     }
 
     public void ScrollTo(double normalizedTargetX, double? easeOutDurationMs = null)
@@ -205,6 +234,9 @@ public sealed class VirtualSpaceEngine : IDisposable
                 _unwrappedTargetX = Math.Clamp(normalizedTargetX, -half, half);
             }
 
+            _inLanding = false;
+            _crossCount = 0;
+            _prevXRel = 0;
             if (easeOutDurationMs.HasValue && easeOutDurationMs.Value > 10)
             {
                 _isGliding = true;
@@ -225,7 +257,30 @@ public sealed class VirtualSpaceEngine : IDisposable
             DebugLogger.Telemetry.IsAnimating = true;
         }
 
-        _wakeEvent.Set();
+        if (!ExternalDriveMode) _wakeEvent.Set();
+        StateChanged?.Invoke();
+    }
+
+    public void SnapTo(double viewportX)
+    {
+        lock (_stateLock)
+        {
+            double target = NormalizeViewport(viewportX, _screenWidth, _screenMultiplier, _boundaryMode);
+            _unwrappedCurrentX = target;
+            _unwrappedTargetX = target;
+            _velocityX = 0;
+            _isGliding = false;
+            _inLanding = false;
+            _crossCount = 0;
+            _prevXRel = 0;
+            _impulseGeneration++;
+            _isAnimating = false;
+            DebugLogger.Telemetry.TargetX = target;
+            DebugLogger.Telemetry.ViewportX = target;
+            DebugLogger.Telemetry.IsAnimating = false;
+        }
+        if (!ExternalDriveMode) _wakeEvent.Set();
+        StateChanged?.Invoke();
     }
 
     public void SnapToOrigin()
@@ -236,12 +291,17 @@ public sealed class VirtualSpaceEngine : IDisposable
             _unwrappedTargetX = 0;
             _velocityX = 0;
             _isGliding = false;
+            _inLanding = false;
+            _crossCount = 0;
+            _prevXRel = 0;
             _impulseGeneration++;
             _isAnimating = false;
             DebugLogger.Telemetry.TargetX = 0;
             DebugLogger.Telemetry.ViewportX = 0;
             DebugLogger.Telemetry.IsAnimating = false;
         }
+        if (!ExternalDriveMode) _wakeEvent.Set();
+        StateChanged?.Invoke();
     }
 
     public void StopImmediately()
@@ -251,6 +311,9 @@ public sealed class VirtualSpaceEngine : IDisposable
             _unwrappedTargetX = _unwrappedCurrentX;
             _velocityX = 0;
             _isGliding = false;
+            _inLanding = false;
+            _crossCount = 0;
+            _prevXRel = 0;
             if (_boundaryMode == BoundaryMode.WrapAround)
             {
                 double total = _screenWidth * (double)_screenMultiplier;
@@ -262,6 +325,174 @@ public sealed class VirtualSpaceEngine : IDisposable
             DebugLogger.Telemetry.TargetX = NormalizeViewport(_unwrappedTargetX, _screenWidth, _screenMultiplier, _boundaryMode);
             DebugLogger.Telemetry.IsAnimating = false;
         }
+        if (!ExternalDriveMode) _wakeEvent.Set();
+        StateChanged?.Invoke();
+    }
+
+    // C¹-continuous tail landing: once within ~2.2px and moving slowly, decelerate quadratically preserving the
+    // exact entry velocity (zero velocity discontinuity, zero pause-then-jump hiccup, and zero 170ms 1px crawl).
+    private const double LandingBandPx = 2.2;
+    private const double LandingBandVelPxPerSec = 30.0;
+    private bool _inLanding;
+    private int _crossCount;
+    private double _prevXRel;
+    private double _landingStartX;
+    private double _landingDurationSec;
+    private double _landingElapsedSec;
+
+    /// <summary>Exact closed-form analytical damped-spring integration over measured dt (immune to frame-time ripple).
+    /// Returns the INTEGER-snapped viewport shared by icons and windows so both step in exact lockstep.</summary>
+    public double AdvanceExternal(double dtSeconds, out bool settledNow)
+    {
+        settledNow = false;
+        double vp;
+        lock (_stateLock)
+        {
+            if (!_isAnimating || _disposed)
+            {
+                vp = NormalizeViewport(_unwrappedCurrentX, _screenWidth, _screenMultiplier, _boundaryMode);
+                DebugLogger.Telemetry.ViewportX = vp;
+                return (int)Math.Round(vp);
+            }
+
+            double dt = Math.Clamp(dtSeconds, 0.0002, 0.06);
+            if (_isGliding)
+            {
+                _glideElapsedSec += dt;
+                double p = Math.Clamp(_glideElapsedSec / _glideDurationSec, 0.0, 1.0);
+                double eased = 1.0 - Math.Pow(1.0 - p, 3.0);
+                _unwrappedCurrentX = _glideStartX + (_glideTargetX - _glideStartX) * eased;
+                if (p >= 1.0)
+                {
+                    _isGliding = false;
+                    FinishLandingNow();
+                    settledNow = true;
+                }
+            }
+            else
+            {
+                if (!_inLanding)
+                {
+                    double xRel = _unwrappedCurrentX - _unwrappedTargetX;
+                    double vRel = _velocityX;
+                    StepAnalyticSpring(ref xRel, ref vRel, _stiffness, _dampingRatio, dt);
+                    _unwrappedCurrentX = _unwrappedTargetX + xRel;
+                    _velocityX = vRel;
+                    if (_prevXRel != 0 && Math.Sign(xRel) != Math.Sign(_prevXRel)) _crossCount++;
+                    _prevXRel = xRel;
+
+                    if (_boundaryMode == BoundaryMode.Bounded)
+                    {
+                        double half = GetBoundedHalfSpan(_screenWidth, _screenMultiplier);
+                        if (_unwrappedCurrentX < -half - 120) { _unwrappedCurrentX = -half - 120; _velocityX *= 0.25; }
+                        else if (_unwrappedCurrentX > half + 120) { _unwrappedCurrentX = half + 120; _velocityX *= 0.25; }
+                    }
+
+                    double absRemain = Math.Abs(_unwrappedTargetX - _unwrappedCurrentX);
+                    double absVel = Math.Abs(_velocityX);
+                    bool alreadyOnTargetPixel = absRemain < 0.48 && absVel < 35.0;
+                    bool endBounce = (_crossCount >= 1 && absRemain < 2.2 && absVel < 40.0) || (_crossCount >= 2 && absRemain < 4.0);
+                    if (absRemain < 0.08 || alreadyOnTargetPixel)
+                    {
+                        FinishLandingNow();
+                        settledNow = true;
+                    }
+                    else if (endBounce || (absRemain < LandingBandPx && absVel < LandingBandVelPxPerSec))
+                    {
+                        // Constant-deceleration quadratic tail: T = 2*d/v0 guarantees x'(0) == v0 (exact C¹ continuity, no brake-then-jolt).
+                        _inLanding = true;
+                        _landingStartX = _unwrappedCurrentX;
+                        _landingElapsedSec = 0;
+                        _landingDurationSec = Math.Clamp((2.0 * absRemain) / Math.Max(absVel, 18.0), 0.025, 0.11);
+                    }
+                }
+                else
+                {
+                    _landingElapsedSec += dt;
+                    double p = _landingDurationSec > 0 ? Math.Clamp(_landingElapsedSec / _landingDurationSec, 0.0, 1.0) : 1.0;
+                    double inv = 1.0 - p;
+                    double e = 1.0 - inv * inv; // Quadratic ease-out: monotone deceleration from entry velocity to 0
+                    _unwrappedCurrentX = _landingStartX + (_unwrappedTargetX - _landingStartX) * e;
+                    if (p >= 1.0 || Math.Abs(_unwrappedTargetX - _unwrappedCurrentX) < 0.48)
+                    {
+                        _inLanding = false;
+                        FinishLandingNow();
+                        settledNow = true;
+                    }
+                }
+            }
+
+            vp = NormalizeViewport(_unwrappedCurrentX, _screenWidth, _screenMultiplier, _boundaryMode);
+            DebugLogger.Telemetry.ViewportX = vp;
+            return (int)Math.Round(vp);
+        }
+    }
+
+    private void FinishLandingNow()
+    {
+        _unwrappedCurrentX = _unwrappedTargetX;
+        _velocityX = 0;
+        if (_boundaryMode == BoundaryMode.WrapAround)
+        {
+            double total = _screenWidth * (double)_screenMultiplier;
+            _unwrappedCurrentX = WrapSigned(_unwrappedCurrentX, total);
+            _unwrappedTargetX = _unwrappedCurrentX;
+        }
+        _isAnimating = false;
+        DebugLogger.Telemetry.IsAnimating = false;
+    }
+
+    private static void StepAnalyticSpring(ref double x, ref double v, double omega, double zeta, double dt)
+    {
+        if (omega <= 0) return;
+        omega = Math.Clamp(omega, 1.0, 80.0);
+        zeta = Math.Max(0.05, zeta);
+
+        if (zeta < 0.999)
+        {
+            double wd = omega * Math.Sqrt(1.0 - zeta * zeta);
+            double e = Math.Exp(-zeta * omega * dt);
+            double cos = Math.Cos(wd * dt);
+            double sin = Math.Sin(wd * dt);
+            double xNew = e * (x * cos + ((v + zeta * omega * x) / wd) * sin);
+            double vNew = e * (v * cos - ((zeta * omega * v + omega * omega * x) / wd) * sin);
+            x = xNew; v = vNew;
+        }
+        else if (zeta <= 1.001)
+        {
+            double e = Math.Exp(-omega * dt);
+            double c = v + omega * x;
+            double xNew = e * (x + c * dt);
+            double vNew = e * (v - omega * c * dt);
+            x = xNew; v = vNew;
+        }
+        else
+        {
+            double s = Math.Sqrt(zeta * zeta - 1.0);
+            double r1 = -omega * (zeta - s);
+            double r2 = -omega * (zeta + s);
+            double e1 = Math.Exp(r1 * dt);
+            double e2 = Math.Exp(r2 * dt);
+            double c2 = (v - r1 * x) / (r2 - r1);
+            double c1 = x - c2;
+            x = c1 * e1 + c2 * e2;
+            v = c1 * r1 * e1 + c2 * r2 * e2;
+        }
+    }
+
+    /// <summary>Lock-free VirtualToScreenX for per-window hot loops (avoids hundreds of lock acquisitions per batch).</summary>
+    public double VirtualToScreenXFast(double virtualX, double viewportX)
+    {
+        int sw = _screenWidth;
+        int mult = _screenMultiplier;
+        BoundaryMode mode = _boundaryMode;
+        if (mode == BoundaryMode.WrapAround)
+        {
+            double total = sw * (double)mult;
+            double deltaFromCenter = WrapSigned(virtualX - (viewportX + sw * 0.5), total);
+            return deltaFromCenter + sw * 0.5;
+        }
+        return virtualX - viewportX;
     }
 
     public double VirtualToScreenX(double virtualX, double viewportX)
@@ -386,13 +617,22 @@ public sealed class VirtualSpaceEngine : IDisposable
         var sw = Stopwatch.StartNew();
         double lastTime = sw.Elapsed.TotalSeconds;
         bool firstFrameOfBurst = true;
+        WaitHandle[] waitHandles = [_wakeEvent, _cts.Token.WaitHandle];
 
-        while (!_cts.IsCancellationRequested)
+        while (!_disposed && !_cts.IsCancellationRequested)
         {
+          try
+          {
+            if (ExternalDriveMode)
+            {
+                WaitHandle.WaitAny(waitHandles);
+                continue;
+            }
+
             if (!_isAnimating)
             {
-                WaitHandle.WaitAny([_wakeEvent, _cts.Token.WaitHandle]);
-                if (_cts.IsCancellationRequested) break;
+                WaitHandle.WaitAny(waitHandles);
+                if (_disposed || _cts.IsCancellationRequested) break;
                 lastTime = sw.Elapsed.TotalSeconds;
                 firstFrameOfBurst = true;
             }
@@ -405,7 +645,7 @@ public sealed class VirtualSpaceEngine : IDisposable
                 Thread.Sleep(4);
             }
 
-            if (_cts.IsCancellationRequested) break;
+            if (_disposed || _cts.IsCancellationRequested) break;
 
             double now = sw.Elapsed.TotalSeconds;
             double rawDt = now - lastTime;
@@ -419,80 +659,11 @@ public sealed class VirtualSpaceEngine : IDisposable
 
             double dt = Math.Clamp(rawDt, 0.0005, 0.05);
 
-            double viewportToRender;
-            bool settledNow = false;
+            double viewportToRender = AdvanceExternal(dt, out bool settledNow);
             long genAtTick;
-
             lock (_stateLock)
             {
-                if (_isGliding)
-                {
-                    _glideElapsedSec += dt;
-                    double p = Math.Clamp(_glideElapsedSec / _glideDurationSec, 0.0, 1.0);
-                    // Ease-Out Cubic: snappy launch, silky settle, zero overshoot
-                    double eased = 1.0 - Math.Pow(1.0 - p, 3.0);
-                    _unwrappedCurrentX = _glideStartX + (_glideTargetX - _glideStartX) * eased;
-                    if (p >= 1.0)
-                    {
-                        _isGliding = false;
-                        _unwrappedCurrentX = _glideTargetX;
-                        _unwrappedTargetX = _glideTargetX;
-                        _velocityX = 0;
-                        if (_boundaryMode == BoundaryMode.WrapAround)
-                        {
-                            double total = _screenWidth * (double)_screenMultiplier;
-                            _unwrappedCurrentX = WrapSigned(_unwrappedCurrentX, total);
-                            _unwrappedTargetX = _unwrappedCurrentX;
-                        }
-                        _isAnimating = false;
-                        DebugLogger.Telemetry.IsAnimating = false;
-                        settledNow = true;
-                    }
-                }
-                else
-                {
-                    // Semi-implicit Euler 2nd-order damped spring-damper with adaptive sub-stepping
-                    // Guarantees exact identical curve across 60Hz..360Hz+ and zero overshoot for ζ >= 1.0!
-                    double omega = _stiffness;
-                    double zeta = _dampingRatio;
-                    int subSteps = Math.Clamp((int)Math.Ceiling(dt / 0.0025), 2, 24);
-                    double subDt = dt / subSteps;
-
-                    for (int s = 0; s < subSteps; s++)
-                    {
-                        double displacement = _unwrappedCurrentX - _unwrappedTargetX;
-                        double accel = -omega * omega * displacement - 2.0 * zeta * omega * _velocityX;
-                        _velocityX += accel * subDt;
-                        _unwrappedCurrentX += _velocityX * subDt;
-                    }
-
-                    // In bounded mode, gently absorb energy at edges without snapping rigidly
-                    if (_boundaryMode == BoundaryMode.Bounded)
-                    {
-                        double half = GetBoundedHalfSpan(_screenWidth, _screenMultiplier);
-                        if (_unwrappedCurrentX < -half - 120) { _unwrappedCurrentX = -half - 120; _velocityX *= 0.25; }
-                        else if (_unwrappedCurrentX > half + 120) { _unwrappedCurrentX = half + 120; _velocityX *= 0.25; }
-                    }
-
-                    double diff = _unwrappedTargetX - _unwrappedCurrentX;
-                    if (Math.Abs(diff) < 0.25 && Math.Abs(_velocityX) < 4.0)
-                    {
-                        _unwrappedCurrentX = _unwrappedTargetX;
-                        _velocityX = 0;
-                        if (_boundaryMode == BoundaryMode.WrapAround)
-                        {
-                            double total = _screenWidth * (double)_screenMultiplier;
-                            _unwrappedCurrentX = WrapSigned(_unwrappedCurrentX, total);
-                            _unwrappedTargetX = _unwrappedCurrentX;
-                        }
-                        _isAnimating = false;
-                        DebugLogger.Telemetry.IsAnimating = false;
-                        settledNow = true;
-                    }
-                }
-
                 genAtTick = _impulseGeneration;
-                viewportToRender = NormalizeViewport(_unwrappedCurrentX, _screenWidth, _screenMultiplier, _boundaryMode);
             }
 
             try
@@ -515,17 +686,30 @@ public sealed class VirtualSpaceEngine : IDisposable
             {
                 DebugLogger.Log("EngineLoop", $"Frame error: {ex.Message}");
             }
+          }
+          catch (ObjectDisposedException)
+          {
+              break;
+          }
         }
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
+        if (Interlocked.Exchange(ref _disposeSignaled, 1) != 0) return;
         _disposed = true;
-        _cts.Cancel();
-        _wakeEvent.Set();
-        _renderThread.Join(500);
-        _wakeEvent.Dispose();
-        _cts.Dispose();
+        try { _cts.Cancel(); } catch { }
+        try { _wakeEvent.Set(); } catch { }
+
+        // Never dispose sync primitives while the render thread could still be using them.
+        bool exited = false;
+        try { exited = _renderThread.Join(2000); } catch { }
+        if (exited)
+        {
+            try { _wakeEvent.Dispose(); } catch { }
+            try { _cts.Dispose(); } catch { }
+        }
     }
+
+    private int _disposeSignaled;
 }

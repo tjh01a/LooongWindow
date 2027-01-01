@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using WideWindow.Core;
 using WideWindow.Desktop;
 using WideWindow.Interop;
 using WideWindow.Windows;
@@ -7,9 +6,10 @@ using WideWindow.Windows;
 namespace WideWindow.Core;
 
 /// <summary>
-/// Zero-CPU companion watchdog process (`--watchdog <pid>`).
-/// Uses a named kernel EventWaitHandle so clean exits finish in <1ms with zero leftover temp files;
-/// if killed via Task Manager / taskkill / crash, immediately restores DefView & off-screen windows.
+/// Zero-CPU companion watchdog process (`--watchdog &lt;pid&gt;`).
+/// - Holds its own handle to the named stop event so parent death can never destroy the kernel object before we open it.
+/// - Clean exit is strictly determined by the signaled stop event (never by "process handle already gone").
+/// - Crash recovery never touches DefView or windows if a newer live LooongWindow instance already owns running.lock.
 /// </summary>
 public static class Watchdog
 {
@@ -21,7 +21,7 @@ public static class Watchdog
     {
         try
         {
-            _stopEvent?.Dispose();
+            try { _stopEvent?.Dispose(); } catch { }
             _stopEvent = new EventWaitHandle(false, EventResetMode.ManualReset, StopEventName(Environment.ProcessId));
             _stopEvent.Reset();
 
@@ -44,88 +44,109 @@ public static class Watchdog
 
     public static void SignalCleanExitAndStop(Process? watchdogProcess)
     {
-        try
-        {
-            _stopEvent?.Set();
-        }
-        catch
-        {
-            // Ignore
-        }
+        try { _stopEvent?.Set(); } catch { }
 
         try
         {
             if (watchdogProcess != null && !watchdogProcess.HasExited)
             {
-                if (!watchdogProcess.WaitForExit(150))
-                {
-                    watchdogProcess.Kill();
-                }
+                // Give watchdog ample time to observe clean signal and exit on its own; never force-kill prematurely.
+                watchdogProcess.WaitForExit(2500);
             }
         }
-        catch
-        {
-            // Ignore
-        }
-        finally
-        {
-            _stopEvent?.Dispose();
-            _stopEvent = null;
-        }
+        catch { }
     }
 
     public static void Run(int mainPid)
     {
         bool cleanExit = false;
+        Process? main = null;
+
         try
         {
-            using var stopEvt = EventWaitHandle.OpenExisting(StopEventName(mainPid));
-            using var main = Process.GetProcessById(mainPid);
-            using var mainHandle = new ManualResetEvent(false)
-            {
-                SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(main.Handle, ownsHandle: false)
-            };
+            // Constructor opens existing event OR creates a new one and keeps the kernel object alive in THIS process.
+            using var stopEvt = new EventWaitHandle(false, EventResetMode.ManualReset, StopEventName(mainPid), out bool createdNew);
 
-            int signaled = WaitHandle.WaitAny([stopEvt, mainHandle]);
-            cleanExit = signaled == 0 || stopEvt.WaitOne(0);
-        }
-        catch (WaitHandleCannotBeOpenedException)
-        {
-            // Main process already signaled clean exit or closed handle
-            return;
+            try { main = Process.GetProcessById(mainPid); }
+            catch (ArgumentException) { main = null; } // Already exited before we could open a handle
+
+            if (main == null)
+            {
+                cleanExit = !createdNew && stopEvt.WaitOne(0);
+            }
+            else
+            {
+                using (main)
+                {
+                    try
+                    {
+                        // Clean exit is signaled via stopEvt (immediate wake). Crash exit detected via HasExited within <=250ms.
+                        while (!stopEvt.WaitOne(250))
+                        {
+                            if (main.HasExited) break;
+                        }
+                        cleanExit = stopEvt.WaitOne(0);
+                    }
+                    catch
+                    {
+                        cleanExit = stopEvt.WaitOne(0);
+                    }
+                }
+            }
+
+            if (cleanExit) return;
         }
         catch
         {
-            // Fallback: wait on process exit if handle access failed
+            // On unexpected exception, check the clean-exit event one last time before touching anything.
             try
             {
-                using var main = Process.GetProcessById(mainPid);
-                main.WaitForExit();
+                using var evt = new EventWaitHandle(false, EventResetMode.ManualReset, StopEventName(mainPid));
+                if (evt.WaitOne(0)) return;
             }
             catch { }
         }
 
-        if (cleanExit) return;
+        // Unclean termination confirmed. Abort if a different live instance already owns the run lock.
+        if (IsAnotherLiveInstanceOwningLock(mainPid)) return;
 
-        // Unclean termination! Immediately restore native desktop visibility, opacity,
-        // AND pull every off-screen Mode B window back onto the primary monitor work area.
-        var handles = DesktopWindowFinder.FindDesktop();
-        if (handles != null)
+        try
         {
-            Win32.SetLayeredWindowAttributes(handles.DefView, 0, 255, Win32.LWA_ALPHA);
-            Win32.ShowWindow(handles.ListView, Win32.SW_SHOWNA);
-            Win32.ShowWindow(handles.DefView, Win32.SW_SHOWNA);
-            Win32.RedrawWindow(handles.DefView, IntPtr.Zero, IntPtr.Zero,
-                Win32.RDW_INVALIDATE | Win32.RDW_ERASE | Win32.RDW_ALLCHILDREN | Win32.RDW_UPDATENOW);
+            var handles = DesktopWindowFinder.FindDesktop();
+            if (handles != null)
+            {
+                Win32.SetLayeredWindowAttributes(handles.DefView, 0, 255, Win32.LWA_ALPHA);
+                Win32.ShowWindow(handles.ListView, Win32.SW_SHOWNA);
+                Win32.ShowWindow(handles.DefView, Win32.SW_SHOWNA);
+                Win32.RedrawWindow(handles.DefView, IntPtr.Zero, IntPtr.Zero,
+                    Win32.RDW_INVALIDATE | Win32.RDW_ERASE | Win32.RDW_ALLCHILDREN | Win32.RDW_UPDATENOW);
+            }
         }
+        catch { }
 
         try
         {
             WindowManagerDriver.RecoverWindowsFromCrashSnapshot();
         }
-        catch
+        catch { }
+
+        // Only release lock if it still belongs to the dead mainPid (never delete a newer instance's lock).
+        try
         {
-            // Best-effort crash recovery
+            if (StatePersistence.GetRunLockPid() == mainPid) StatePersistence.ReleaseRunLock();
         }
+        catch { }
+    }
+
+    private static bool IsAnotherLiveInstanceOwningLock(int deadMainPid)
+    {
+        try
+        {
+            int lockPid = StatePersistence.GetRunLockPid();
+            if (lockPid <= 0 || lockPid == deadMainPid) return false;
+            using var p = Process.GetProcessById(lockPid);
+            return !p.HasExited && string.Equals(p.ProcessName, "LooongWindow", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
     }
 }

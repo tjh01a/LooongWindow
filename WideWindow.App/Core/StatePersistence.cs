@@ -20,6 +20,20 @@ public static class StatePersistence
     private static string VirtualLayoutPath => Path.Combine(Dir, "virtual_layout.json");
     private static string WindowSnapshotPath => Path.Combine(Dir, "window_snapshot.json");
     private static string LockFilePath => Path.Combine(Dir, "running.lock");
+    private static readonly object IoLock = new();
+
+    public static int GetRunLockPid()
+    {
+        try
+        {
+            if (!File.Exists(LockFilePath)) return 0;
+            string txt = File.ReadAllText(LockFilePath);
+            int sep = txt.IndexOf('|');
+            string first = sep >= 0 ? txt[..sep] : txt;
+            return int.TryParse(first.Trim(), out int pid) ? pid : 0;
+        }
+        catch { return 0; }
+    }
 
     /// <summary>
     /// Write-once permanent backup: NEVER overwrites an existing original_layout_backup.json.
@@ -44,37 +58,41 @@ public static class StatePersistence
 
     public static void AcquireRunLock()
     {
-        Directory.CreateDirectory(Dir);
-        File.WriteAllText(LockFilePath, $"{Environment.ProcessId}|{DateTime.UtcNow:O}");
+        lock (IoLock)
+        {
+            try
+            {
+                Directory.CreateDirectory(Dir);
+                File.WriteAllText(LockFilePath, $"{Environment.ProcessId}|{DateTime.UtcNow:O}");
+            }
+            catch { }
+        }
     }
 
     public static void ReleaseRunLock()
     {
-        try
+        lock (IoLock)
         {
-            if (File.Exists(LockFilePath))
+            try
             {
-                File.Delete(LockFilePath);
+                if (File.Exists(LockFilePath)) File.Delete(LockFilePath);
             }
-        }
-        catch
-        {
-            // Ignore
+            catch { }
         }
     }
 
     public static void SaveVirtualLayout(VirtualDesktopLayout layout)
     {
-        try
+        lock (IoLock)
         {
-            Directory.CreateDirectory(Dir);
-            string tmp = VirtualLayoutPath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(layout, JsonOptions));
-            File.Move(tmp, VirtualLayoutPath, overwrite: true);
-        }
-        catch
-        {
-            // Ignore
+            try
+            {
+                Directory.CreateDirectory(Dir);
+                string tmp = VirtualLayoutPath + $".{Environment.ProcessId}.tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(layout, JsonOptions));
+                File.Move(tmp, VirtualLayoutPath, overwrite: true);
+            }
+            catch { }
         }
     }
 
@@ -93,16 +111,16 @@ public static class StatePersistence
 
     public static void SaveWindowSnapshot(WindowRecoverySnapshot snapshot)
     {
-        try
+        lock (IoLock)
         {
-            Directory.CreateDirectory(Dir);
-            string tmp = WindowSnapshotPath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(snapshot, JsonOptions));
-            File.Move(tmp, WindowSnapshotPath, overwrite: true);
-        }
-        catch
-        {
-            // Ignore transient IO failures
+            try
+            {
+                Directory.CreateDirectory(Dir);
+                string tmp = WindowSnapshotPath + $".{Environment.ProcessId}.tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(snapshot, JsonOptions));
+                File.Move(tmp, WindowSnapshotPath, overwrite: true);
+            }
+            catch { }
         }
     }
 
@@ -121,16 +139,13 @@ public static class StatePersistence
 
     public static void ClearWindowSnapshot()
     {
-        try
+        lock (IoLock)
         {
-            if (File.Exists(WindowSnapshotPath))
+            try
             {
-                File.Delete(WindowSnapshotPath);
+                if (File.Exists(WindowSnapshotPath)) File.Delete(WindowSnapshotPath);
             }
-        }
-        catch
-        {
-            // Ignore
+            catch { }
         }
     }
 }

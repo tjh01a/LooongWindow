@@ -27,7 +27,6 @@ public enum DesktopPhase
 /// </summary>
 public sealed class DesktopIconDriver : IDisposable
 {
-    private const int TextBufferChars = 260;
     private const int EdgeScrollZonePx = 48;
 
     private enum PointerMode
@@ -51,6 +50,7 @@ public sealed class DesktopIconDriver : IDisposable
         public int ItemBoundsOffsetY { get; set; } = 3;
         public int BoundsWidth { get; set; } = 111;
         public int BoundsHeight { get; set; } = 148;
+        public DesktopGpuRenderer.CachedSprite? CachedSprite { get; set; }
     }
 
     // Win11 Fluent translucent colors (premultiplied RGBA)
@@ -72,10 +72,6 @@ public sealed class DesktopIconDriver : IDisposable
     private readonly SynchronizationContext? _uiSyncContext;
 
     private DesktopHandles _handles;
-    private IntPtr _explorerProcess;
-    private IntPtr _remoteMem;
-    private IntPtr _remoteLvItemPtr;
-    private IntPtr _remoteTextPtr;
     private int _iconSpacingX = 111;
     private int _iconSpacingY = 166;
     private int _gridOriginX = 5;
@@ -111,6 +107,8 @@ public sealed class DesktopIconDriver : IDisposable
     // Inline F2 rename overlay form
     private Form? _renameForm;
     private Font? _renameFont;
+    private string? _renamingKey;
+    private int _desktopIconSizePx;
 
     // Real-time desktop filesystem watchers (User Desktop + Public Desktop) + dedicated STA sync thread
     private FileSystemWatcher? _userDesktopWatcher;
@@ -119,8 +117,16 @@ public sealed class DesktopIconDriver : IDisposable
     private readonly AutoResetEvent _fsSyncWake = new(false);
     private readonly Thread _fsSyncThread;
     private readonly System.Collections.Concurrent.ConcurrentQueue<(string OldPath, string NewPath)> _pendingRenames = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _dirtySpritePaths = new(StringComparer.OrdinalIgnoreCase);
+    private volatile int _pendingFsEnumerate;
+    private volatile int _pendingFullRebuild;
+    private volatile int _pendingRecycleBinRefresh;
     private Point? _pendingExternalDropVirtualPt;
     private long _pendingDropExpireTick;
+
+    // Type-ahead keyboard prefix search state (UI thread only)
+    private string _typeAheadBuffer = string.Empty;
+    private long _typeAheadLastTick;
 
     private volatile DesktopPhase _phase = DesktopPhase.Native;
     private double _lastViewportX;
@@ -169,13 +175,28 @@ public sealed class DesktopIconDriver : IDisposable
             _gpu.CanvasMouseDoubleClick += OnCanvasDoubleClick;
             _gpu.CanvasMouseWheel += OnCanvasMouseWheel;
             _gpu.CanvasKeyDown += OnCanvasKeyDown;
+            _gpu.CanvasCharInput += OnCanvasCharInput;
             _gpu.CanvasCaptureLost += OnCanvasCaptureLost;
             _gpu.CanvasFilesDropped += OnCanvasFilesDropped;
-            _gpu.DeviceRecovered += () => ForceRecaptureNativeLayer();
+            _gpu.DeviceRecovered += OnGpuDeviceRecovered;
         }
 
-        _handles = handles;
         ReadIconSpacing();
+    }
+
+    private void OnGpuDeviceRecovered() => ForceRecaptureNativeLayer();
+
+    private void ScheduleFsSync(int delayMs)
+    {
+        if (_disposed) return;
+        Interlocked.Exchange(ref _pendingFsEnumerate, 1);
+        try { _fsSyncDebounceTimer.Change(delayMs, Timeout.Infinite); } catch (ObjectDisposedException) { }
+    }
+
+    private void ScheduleSpriteRefreshOnly(int delayMs)
+    {
+        if (_disposed) return;
+        try { _fsSyncDebounceTimer.Change(delayMs, Timeout.Infinite); } catch (ObjectDisposedException) { }
     }
 
     private void SignalFsSync()
@@ -199,7 +220,20 @@ public sealed class DesktopIconDriver : IDisposable
             if (_disposed) break;
             try
             {
-                SyncShellItemsFromDisk();
+                bool fullRebuild = Interlocked.Exchange(ref _pendingFullRebuild, 0) != 0;
+                bool doFsEnum = Interlocked.Exchange(ref _pendingFsEnumerate, 0) != 0;
+                if (doFsEnum)
+                {
+                    SyncShellItemsFromDisk();
+                }
+                if (fullRebuild)
+                {
+                    RebuildAllUnifiedSprites();
+                }
+                else
+                {
+                    FlushDirtySpritePaths();
+                }
             }
             catch (Exception ex)
             {
@@ -210,43 +244,13 @@ public sealed class DesktopIconDriver : IDisposable
 
     private static Vector4 Premult(float r, float g, float b, float a) => new(r * a, g * a, b * a, a);
 
-    private void AttachToExplorer(DesktopHandles handles)
-    {
-        ReleaseExplorerResources();
-
-        _handles = handles;
-        _gpu?.UpdateProgmanHandle(handles.Progman);
-        _explorerProcess = Win32.OpenProcess(
-            Win32.PROCESS_VM_OPERATION | Win32.PROCESS_VM_READ | Win32.PROCESS_VM_WRITE,
-            false,
-            handles.ExplorerPid);
-
-        if (_explorerProcess == IntPtr.Zero)
-        {
-            throw new InvalidOperationException($"Failed to open explorer.exe (PID {handles.ExplorerPid}), Win32 error {Marshal.GetLastWin32Error()}.");
-        }
-
-        const int totalBytes = 64 + 128 + (TextBufferChars * 2);
-        _remoteMem = Win32.VirtualAllocEx(
-            _explorerProcess,
-            IntPtr.Zero,
-            (UIntPtr)totalBytes,
-            Win32.MEM_COMMIT | Win32.MEM_RESERVE,
-            Win32.PAGE_READWRITE);
-
-        if (_remoteMem == IntPtr.Zero)
-        {
-            ReleaseExplorerResources();
-            throw new InvalidOperationException($"VirtualAllocEx failed with Win32 error {Marshal.GetLastWin32Error()}.");
-        }
-
-        _remoteLvItemPtr = IntPtr.Add(_remoteMem, 64);
-        _remoteTextPtr = IntPtr.Add(_remoteLvItemPtr, 128);
-    }
-
     private void ReadIconSpacing()
     {
-        long spacing = Win32.SendMessage(_handles.ListView, Win32.LVM_GETITEMSPACING, IntPtr.Zero, IntPtr.Zero).ToInt64();
+        // Timeout-guarded read-only query: never block UI thread if Explorer is busy.
+        IntPtr res;
+        Win32.SendMessageTimeout(_handles.ListView, Win32.LVM_GETITEMSPACING, IntPtr.Zero, IntPtr.Zero,
+            Win32.SMTO_ABORTIFHUNG | Win32.SMTO_BLOCK, 120, out res);
+        long spacing = res.ToInt64();
         int dx = (int)(spacing & 0xFFFF);
         int dy = (int)((spacing >> 16) & 0xFFFF);
         if (dx > 20 && dx < 600) _iconSpacingX = dx;
@@ -283,6 +287,8 @@ public sealed class DesktopIconDriver : IDisposable
             var fresh = DesktopWindowFinder.FindDesktop();
             if (fresh == null) return false;
 
+            bool listViewChanged = fresh.ListView != _handles.ListView;
+            bool dpiChanged = fresh.Dpi != _handles.Dpi;
             bool changed =
                 fresh.ScreenWidth != _handles.ScreenWidth ||
                 fresh.ScreenHeight != _handles.ScreenHeight ||
@@ -290,9 +296,9 @@ public sealed class DesktopIconDriver : IDisposable
                 fresh.MonitorTop != _handles.MonitorTop ||
                 fresh.WorkWidth != _handles.WorkWidth ||
                 fresh.WorkHeight != _handles.WorkHeight ||
-                fresh.Dpi != _handles.Dpi ||
+                dpiChanged ||
                 fresh.RefreshRateHz != _handles.RefreshRateHz ||
-                fresh.ListView != _handles.ListView;
+                listViewChanged;
 
             _handles = fresh;
             _gpu?.UpdateProgmanHandle(fresh.Progman);
@@ -304,6 +310,15 @@ public sealed class DesktopIconDriver : IDisposable
             {
                 _gpu?.Resize(fresh.ScreenWidth, fresh.ScreenHeight, fresh.MonitorLeft, fresh.MonitorTop);
                 _engine.UpdateScreenWidth(fresh.ScreenWidth, fresh.RefreshRateHz);
+                if (listViewChanged && _phase == DesktopPhase.CanvasActive)
+                {
+                    _gpu?.ShowOverlay(fresh.Progman);
+                    Win32.ShowWindow(fresh.DefView, Win32.SW_HIDE);
+                }
+                if (dpiChanged && _hasInitialized)
+                {
+                    ForceRecaptureNativeLayer();
+                }
                 DebugLogger.Log("Driver",
                     $"Display metrics updated: {fresh.ScreenWidth}x{fresh.ScreenHeight}@{fresh.RefreshRateHz}Hz DPI={fresh.Dpi} origin=({fresh.MonitorLeft},{fresh.MonitorTop}) work={fresh.WorkWidth}x{fresh.WorkHeight}");
             }
@@ -326,7 +341,7 @@ public sealed class DesktopIconDriver : IDisposable
     public void MarkNativeContentDirty(string reason)
     {
         if (_disposed || !_hasInitialized) return;
-        _fsSyncDebounceTimer.Change(150, Timeout.Infinite);
+        ScheduleFsSync(150);
     }
 
     public bool InitializeOnStartup(out bool recoveredFromCrash)
@@ -338,7 +353,6 @@ public sealed class DesktopIconDriver : IDisposable
             if (!EnsureAttached()) return false;
 
             // Always ensure native DefView/ListView are visible before initial sprite capture
-            Win32.SetLayeredWindowAttributes(_handles.DefView, 0, 255, Win32.LWA_ALPHA);
             Win32.ShowWindow(_handles.DefView, Win32.SW_SHOWNA);
             Win32.ShowWindow(_handles.ListView, Win32.SW_SHOWNA);
             Win32.DwmFlush();
@@ -349,15 +363,22 @@ public sealed class DesktopIconDriver : IDisposable
                 StatePersistence.ReleaseRunLock();
             }
 
-            // 1. Read real desktop icon positions via ZERO-INJECTION official IFolderView COM first!
-            //    (Falls back briefly to OpenProcess/VirtualAllocEx only if COM is unavailable, releasing immediately!)
-            var rawIcons = ReadDesktopIconsZeroInjectionOrFallback(includeBounds: true);
+            // 1. Read real desktop icon positions AND matching ShellItem (PIDL-bound) via official IFolderView COM.
+            //    Pure zero-injection: if COM is unavailable we fail safely with native desktop visible (never OpenProcess).
+            var rawIcons = ReadDesktopIconsViaCom(includeBounds: true);
+            if (rawIcons == null)
+            {
+                DebugLogger.Log("Startup", "IFolderView COM unavailable; aborting canvas activation without hiding native DefView.");
+                return false;
+            }
             if (rawIcons.Count > 0)
             {
-                _gridOriginX = rawIcons.Min(r => Math.Max(0, r.X % _iconSpacingX));
-                _gridOriginY = rawIcons.Min(r => Math.Max(0, r.Y % _iconSpacingY));
-                if (_gridOriginX > 40) _gridOriginX = 5;
-                if (_gridOriginY > 40) _gridOriginY = 2;
+                int workOffX = _handles.WorkLeft - _handles.MonitorLeft;
+                int workOffY = _handles.WorkTop - _handles.MonitorTop;
+                _gridOriginX = rawIcons.Min(r => Math.Max(workOffX, workOffX + Math.Max(0, (r.X - workOffX) % _iconSpacingX)));
+                _gridOriginY = rawIcons.Min(r => Math.Max(workOffY, workOffY + Math.Max(0, (r.Y - workOffY) % _iconSpacingY)));
+                if (_gridOriginX > workOffX + 40) _gridOriginX = workOffX + 5;
+                if (_gridOriginY > workOffY + 40) _gridOriginY = workOffY + 2;
 
                 var withBounds = rawIcons.Where(r => r.HasBounds).ToList();
                 if (withBounds.Count > 0)
@@ -369,18 +390,8 @@ public sealed class DesktopIconDriver : IDisposable
                 }
             }
 
-            // 2. Enumerate real Shell namespace items (PIDLs, full paths, Recycle Bin, etc.)
+            // 2. Hidden shell namespace roots (for incremental sync filtering) — pairing itself comes 1:1 from IFolderView!
             var shellItems = DesktopShellService.EnumerateDesktopItems();
-            var shellByDisplay = new Dictionary<string, Queue<DesktopShellItem>>(StringComparer.OrdinalIgnoreCase);
-            foreach (var si in shellItems)
-            {
-                if (!shellByDisplay.TryGetValue(si.DisplayName, out var q))
-                {
-                    q = new Queue<DesktopShellItem>();
-                    shellByDisplay[si.DisplayName] = q;
-                }
-                q.Enqueue(si);
-            }
 
             // 3. Load saved virtual layout (if user previously arranged icons across 3W)
             var savedVirtual = StatePersistence.LoadVirtualLayout();
@@ -403,27 +414,23 @@ public sealed class DesktopIconDriver : IDisposable
 
             foreach (var raw in rawIcons)
             {
-                DesktopShellItem? matchedShell = null;
-                if (shellByDisplay.TryGetValue(raw.DisplayName, out var q) && q.Count > 0)
-                {
-                    matchedShell = q.Dequeue();
-                }
-
+                // Exact 1:1 pairing from IFolderView PIDL -> no DisplayName queue mismatching (prevents opening/deleting wrong file!)
+                DesktopShellItem? matchedShell = raw.ShellItem;
                 string key = matchedShell?.Key ?? raw.Key;
                 if (!usedKeys.Add(key))
                 {
-                    key = raw.Key;
+                    key = $"{key}#dup{raw.Index}";
                     usedKeys.Add(key);
                 }
 
                 int safeX = ClampToVisibleX(raw.X);
                 int safeY = ClampToVisibleY(raw.Y);
 
-                nativeSnapshot.Icons.Add(new SavedIconPoint { Key = raw.Key, X = safeX, Y = safeY });
+                nativeSnapshot.Icons.Add(new SavedIconPoint { Key = key, X = safeX, Y = safeY });
 
                 double vx = raw.X;
                 int vy = raw.Y;
-                if (savedMap.TryGetValue(key, out var sv) || savedMap.TryGetValue(raw.Key, out sv))
+                if (savedMap.TryGetValue(key, out var sv) || (matchedShell != null && savedMap.TryGetValue(matchedShell.ParsingName, out sv)))
                 {
                     vx = sv.VirtualX;
                     vy = ClampToVisibleY(sv.VirtualY);
@@ -482,31 +489,46 @@ public sealed class DesktopIconDriver : IDisposable
             StatePersistence.SaveOriginalBackupIfMissing(nativeSnapshot);
             StatePersistence.AcquireRunLock();
 
-            // 4. Capture 100% genuine Win11 native pixel sprites while DefView is still visible!
+            // 4. Default (DesktopIconSizePx == 0): capture 100% genuine Win11 native pixel sprites via PrintWindow
+            //    while DefView is still visible -> ZERO visual change when launching LooongWindow!
+            //    Only use unified rendering when user explicitly zoomed icon size via Ctrl+Wheel / View menu.
             if (_gpu != null)
             {
-                int cropOffX = _handles.MonitorLeft - _handles.DefViewLeft;
-                int cropOffY = _handles.MonitorTop - _handles.DefViewTop;
-                _gpu.CaptureNativeDesktopLayer(
-                    _handles.DefView,
-                    0,
-                    captureItems,
-                    isNativeDesktopVisible: true,
-                    defViewWidth: _handles.DefViewWidth,
-                    defViewHeight: _handles.DefViewHeight,
-                    cropOffsetX: cropOffX,
-                    cropOffsetY: cropOffY);
-
-                // Ensure any item not captured by PrintWindow gets a crisp high-DPI Shell fallback sprite
-                foreach (var ic in newList)
+                if (_settings.DesktopIconSizePx > 0)
                 {
-                    if (!_gpu.TryGetSprite(ic.Key, out _) && ic.ShellItem != null)
+                    ApplyIconSizeMetrics(_settings.DesktopIconSizePx, resnapIcons: false);
+                    RebuildAllUnifiedSprites();
+                }
+                else
+                {
+                    int cropOffX = _handles.MonitorLeft - _handles.DefViewLeft;
+                    int cropOffY = _handles.MonitorTop - _handles.DefViewTop;
+                    _gpu.CaptureNativeDesktopLayer(
+                        _handles.DefView,
+                        0,
+                        captureItems,
+                        isNativeDesktopVisible: true,
+                        defViewWidth: _handles.DefViewWidth,
+                        defViewHeight: _handles.DefViewHeight,
+                        cropOffsetX: cropOffX,
+                        cropOffsetY: cropOffY);
+
+                    GetDesktopIconMetrics(out int fallbackIconPx, out _, out _);
+                    foreach (var ic in newList)
                     {
-                        byte[]? bgra = DesktopShellService.RenderFallbackSpriteBgra(ic.ShellItem, ic.BoundsWidth, ic.BoundsHeight, _handles.Dpi);
-                        if (bgra != null)
+                        if (!_gpu.TryGetSprite(ic.Key, out var sp) || sp == null)
                         {
-                            _gpu.UploadSpriteBgra(ic.Key, bgra, ic.BoundsWidth, ic.BoundsHeight);
+                            if (ic.ShellItem != null)
+                            {
+                                byte[]? bgra = DesktopShellService.RenderFallbackSpriteBgra(ic.ShellItem, ic.BoundsWidth, ic.BoundsHeight, _handles.Dpi, fallbackIconPx);
+                                if (bgra != null)
+                                {
+                                    _gpu.UploadSpriteBgra(ic.Key, bgra, ic.BoundsWidth, ic.BoundsHeight);
+                                    _gpu.TryGetSprite(ic.Key, out sp);
+                                }
+                            }
                         }
+                        ic.CachedSprite = sp;
                     }
                 }
             }
@@ -532,22 +554,21 @@ public sealed class DesktopIconDriver : IDisposable
     {
         if (_gpu == null) return;
 
-        // Show canvas FIRST -> render & flush -> THEN hide native DefView (0-frame flash!)
+        // Flip phase to CanvasActive and commit the initial frame synchronously BEFORE hiding native DefView
+        // so FrameConductor never drops the wake-up frame and the desktop never flashes blank.
+        _phase = DesktopPhase.CanvasActive;
         _gpu.ShowOverlay(_handles.Progman);
-        RenderCurrentFrameInternal(_lastViewportX);
+        RenderCurrentFrameInternal(_lastViewportX, allowDirect: true);
         Win32.DwmFlush();
 
-        Win32.SetLayeredWindowAttributes(_handles.DefView, 0, 0, Win32.LWA_ALPHA);
         Win32.ShowWindow(_handles.DefView, Win32.SW_HIDE);
 
-        _phase = DesktopPhase.CanvasActive;
         DebugLogger.Telemetry.Phase = _phase.ToString();
         DebugLogger.Log("Canvas", $"Activated {_handles.RefreshRateHz}Hz interactive canvas ({_gpu.LastZOrderInfo})");
     }
 
     private void DeactivateCanvasLocked()
     {
-        Win32.SetLayeredWindowAttributes(_handles.DefView, 0, 255, Win32.LWA_ALPHA);
         Win32.ShowWindow(_handles.ListView, Win32.SW_SHOWNA);
         Win32.ShowWindow(_handles.DefView, Win32.SW_SHOWNA);
         Win32.RedrawWindow(_handles.DefView, IntPtr.Zero, IntPtr.Zero,
@@ -589,66 +610,89 @@ public sealed class DesktopIconDriver : IDisposable
     public void ForceRecaptureNativeLayer()
     {
         if (_disposed || _gpu == null) return;
-        RunOnUiThread(() =>
+        Interlocked.Exchange(ref _pendingFullRebuild, 1);
+        ScheduleFsSync(10);
+    }
+
+    private void RebuildAllUnifiedSprites()
+    {
+        if (_disposed || _gpu == null) return;
+        var sw = Stopwatch.StartNew();
+
+        List<TrackedIcon> snapshot;
+        lock (_stateLock)
         {
-            lock (_nativeOpLock)
+            snapshot = new List<TrackedIcon>(_icons);
+        }
+
+        _gpu.ClearAllSprites();
+        GetDesktopIconMetrics(out int iconPx, out _, out _);
+        uint dpi = _handles.Dpi > 0 ? _handles.Dpi : 96u;
+        int rendered = 0;
+
+        foreach (var ic in snapshot)
+        {
+            if (_disposed) return;
+            if (ic.ShellItem == null) continue;
+            byte[]? bgra = DesktopShellService.RenderFallbackSpriteBgra(ic.ShellItem, ic.BoundsWidth, ic.BoundsHeight, dpi, iconPx);
+            if (bgra != null)
             {
-                if (!EnsureAttached()) return;
-                bool wasActive = _phase == DesktopPhase.CanvasActive;
-                if (wasActive)
+                _gpu.UploadSpriteBgra(ic.Key, bgra, ic.BoundsWidth, ic.BoundsHeight);
+                if (_gpu.TryGetSprite(ic.Key, out var sp))
                 {
-                    Win32.SetLayeredWindowAttributes(_handles.DefView, 0, 255, Win32.LWA_ALPHA);
-                    Win32.ShowWindow(_handles.DefView, Win32.SW_SHOWNA);
-                    Win32.ShowWindow(_handles.ListView, Win32.SW_SHOWNA);
-                    Win32.RedrawWindow(_handles.ListView, IntPtr.Zero, IntPtr.Zero,
-                        Win32.RDW_INVALIDATE | Win32.RDW_ERASE | Win32.RDW_ALLCHILDREN | Win32.RDW_UPDATENOW);
-                    Win32.DwmFlush();
-                }
-
-                var rawIcons = ReadDesktopIconsZeroInjectionOrFallback(includeBounds: true);
-                var captureItems = new List<DesktopGpuRenderer.IconCaptureItem>(rawIcons.Count);
-                lock (_stateLock)
-                {
-                    var keyQueueByName = new Dictionary<string, Queue<string>>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var x in _icons)
-                    {
-                        if (!keyQueueByName.TryGetValue(x.DisplayName, out var q))
-                        {
-                            q = new Queue<string>();
-                            keyQueueByName[x.DisplayName] = q;
-                        }
-                        q.Enqueue(x.Key);
-                    }
-                    foreach (var raw in rawIcons)
-                    {
-                        if (!raw.HasBounds) continue;
-                        if (keyQueueByName.TryGetValue(raw.DisplayName, out var q) && q.Count > 0)
-                        {
-                            string key = q.Dequeue();
-                            captureItems.Add(new DesktopGpuRenderer.IconCaptureItem(key, raw.BoundsLeft, raw.BoundsTop, raw.BoundsRight, raw.BoundsBottom));
-                        }
-                    }
-                }
-                int cropOffX = _handles.MonitorLeft - _handles.DefViewLeft;
-                int cropOffY = _handles.MonitorTop - _handles.DefViewTop;
-                _gpu.CaptureNativeDesktopLayer(
-                    _handles.DefView,
-                    0,
-                    captureItems,
-                    isNativeDesktopVisible: true,
-                    defViewWidth: _handles.DefViewWidth,
-                    defViewHeight: _handles.DefViewHeight,
-                    cropOffsetX: cropOffX,
-                    cropOffsetY: cropOffY);
-
-                if (wasActive)
-                {
-                    Win32.SetLayeredWindowAttributes(_handles.DefView, 0, 0, Win32.LWA_ALPHA);
-                    Win32.ShowWindow(_handles.DefView, Win32.SW_HIDE);
-                    RenderCurrentFrameInternal(_lastViewportX);
+                    lock (_stateLock) ic.CachedSprite = sp;
+                    rendered++;
                 }
             }
-        });
+        }
+
+        sw.Stop();
+        DebugLogger.Log("GPU", $"Unified sprite rebuild: {rendered}/{snapshot.Count} icons (size={iconPx}px) in {sw.Elapsed.TotalMilliseconds:F1}ms");
+
+        if (_phase == DesktopPhase.CanvasActive)
+        {
+            RenderCurrentFrameInternal(_engine.CurrentViewportX);
+        }
+    }
+
+    private void FlushDirtySpritePaths()
+    {
+        if (_disposed || _gpu == null) return;
+        bool refreshRecycleBin = Interlocked.Exchange(ref _pendingRecycleBinRefresh, 0) != 0;
+        if (_dirtySpritePaths.IsEmpty && !refreshRecycleBin) return;
+
+        var toRefresh = new List<TrackedIcon>();
+        var keys = _dirtySpritePaths.Keys.ToList();
+        foreach (var p in keys) _dirtySpritePaths.TryRemove(p, out _);
+
+        lock (_stateLock)
+        {
+            foreach (var p in keys)
+            {
+                if (_iconsByKey.TryGetValue(p, out var ic)) toRefresh.Add(ic);
+            }
+            if (refreshRecycleBin)
+            {
+                foreach (var ic in _icons)
+                {
+                    if (ic.ShellItem?.IsRecycleBin == true && !toRefresh.Contains(ic))
+                    {
+                        toRefresh.Add(ic);
+                    }
+                }
+            }
+        }
+
+        if (toRefresh.Count == 0) return;
+        foreach (var ic in toRefresh)
+        {
+            if (_disposed) return;
+            RenderAndUploadIconSprite(ic);
+        }
+        if (_phase == DesktopPhase.CanvasActive)
+        {
+            RenderCurrentFrameInternal(_engine.CurrentViewportX);
+        }
     }
 
     public void ResetVirtualLayoutToNative()
@@ -760,6 +804,20 @@ public sealed class DesktopIconDriver : IDisposable
     {
         if (_disposed || !_settings.Enabled) return;
         CloseRenameBox();
+
+        // Ctrl + MouseWheel zooms desktop icon size just like native Windows Explorer!
+        if ((Control.ModifierKeys & Keys.Control) != 0)
+        {
+            GetDesktopIconMetrics(out int curPx, out _, out _);
+            int step = delta > 0 ? 10 : -10;
+            int nextPx = Math.Clamp(curPx + step, 32, 144);
+            if (nextPx != curPx)
+            {
+                SetDesktopIconSizePx(nextPx, debounceMs: 90);
+            }
+            return;
+        }
+
         _engine.AddWheelImpulse(delta);
     }
 
@@ -767,12 +825,24 @@ public sealed class DesktopIconDriver : IDisposable
     {
         if (_disposed || _phase != DesktopPhase.CanvasActive) return;
         CloseRenameBox();
+        if (_gpu != null) Win32.SetFocus(_gpu.OverlayHandle);
 
         var hit = HitTestIconAtScreenPoint(pt);
         bool ctrl = (Control.ModifierKeys & Keys.Control) != 0;
 
         if (isRight)
         {
+            if (_pointerMode != PointerMode.None)
+            {
+                _edgeScrollTimer.Stop();
+                lock (_stateLock)
+                {
+                    _pointerMode = PointerMode.None;
+                    _dropTargetKey = null;
+                }
+                _externalHoverStartTick = 0;
+                Win32.ReleaseCapture();
+            }
             lock (_stateLock)
             {
                 if (hit != null)
@@ -793,9 +863,12 @@ public sealed class DesktopIconDriver : IDisposable
         }
 
         // Left button down
-        _pressPt = pt;
-        _currentPt = pt;
-        _dragStartViewportX = _engine.CurrentViewportX;
+        lock (_stateLock)
+        {
+            _pressPt = pt;
+            _currentPt = pt;
+            _dragStartViewportX = _engine.CurrentViewportX;
+        }
         _externalHoverStartTick = 0;
 
         if (hit != null)
@@ -811,17 +884,17 @@ public sealed class DesktopIconDriver : IDisposable
                     _selectedKeys.Clear();
                     _selectedKeys.Add(hit.Key);
                 }
+                _pointerMode = PointerMode.PendingIconDrag;
             }
-            _pointerMode = PointerMode.PendingIconDrag;
             Win32.SetCapture(_gpu!.OverlayHandle);
         }
         else
         {
-            if (!ctrl)
+            lock (_stateLock)
             {
-                lock (_stateLock) _selectedKeys.Clear();
+                if (!ctrl) _selectedKeys.Clear();
+                _pointerMode = PointerMode.Marquee;
             }
-            _pointerMode = PointerMode.Marquee;
             Win32.SetCapture(_gpu!.OverlayHandle);
         }
 
@@ -977,28 +1050,43 @@ public sealed class DesktopIconDriver : IDisposable
             var shellItem = hit.ShellItem;
             var name = hit.DisplayName;
             DebugLogger.Log("Action", $"Open '{name}'");
-            // Launch off the UI thread so ShellExecuteEx never freezes the 320Hz canvas or mouse cursor!
-            Task.Run(() => DesktopShellService.OpenItem(shellItem));
+            // Launch on dedicated STA message-pump thread (not MTA Task.Run) so DDE/COM shell verbs work reliably.
+            IntPtr owner = _gpu?.OverlayHandle ?? IntPtr.Zero;
+            DesktopShellService.QueueShellVerbOnStaThread(() => DesktopShellService.OpenItem(shellItem, owner));
         }
     }
 
     private void OnCanvasKeyDown(Keys key)
     {
         if (_disposed || _phase != DesktopPhase.CanvasActive) return;
+        bool alt = (key & Keys.Alt) != 0 || (Control.ModifierKeys & Keys.Alt) != 0;
+        Keys keyCode = key & Keys.KeyCode;
         bool ctrl = (Control.ModifierKeys & Keys.Control) != 0;
         bool shift = (Control.ModifierKeys & Keys.Shift) != 0;
 
-        if (key == Keys.Escape)
+        if (keyCode == Keys.Escape)
         {
+            bool hadCapture = _pointerMode != PointerMode.None;
             _edgeScrollTimer.Stop();
-            _pointerMode = PointerMode.None;
-            _dropTargetKey = null;
-            lock (_stateLock) _selectedKeys.Clear();
+            _typeAheadBuffer = string.Empty;
+            lock (_stateLock)
+            {
+                _pointerMode = PointerMode.None;
+                _dropTargetKey = null;
+                _selectedKeys.Clear();
+            }
+            if (hadCapture) Win32.ReleaseCapture();
             RenderCurrentFrameInternal(_engine.CurrentViewportX);
             return;
         }
 
-        if (ctrl && key == Keys.A)
+        if (keyCode == Keys.F5)
+        {
+            RefreshDesktopAsync();
+            return;
+        }
+
+        if (ctrl && keyCode == Keys.A)
         {
             lock (_stateLock)
             {
@@ -1008,44 +1096,246 @@ public sealed class DesktopIconDriver : IDisposable
             return;
         }
 
-        if (ctrl && key == Keys.V)
+        if (ctrl && keyCode == Keys.V)
         {
+            // Land pasted files neatly on the currently visible viewport instead of off-screen at col 0
+            lock (_stateLock)
+            {
+                int workOffX = _handles.WorkLeft - _handles.MonitorLeft;
+                int workOffY = _handles.WorkTop - _handles.MonitorTop;
+                _pendingExternalDropVirtualPt = new Point(
+                    (int)Math.Round(_engine.ScreenToVirtualX(workOffX + _gridOriginX)),
+                    workOffY + _gridOriginY);
+                _pendingDropExpireTick = Environment.TickCount64 + 6000;
+            }
             DesktopShellService.InvokeBackgroundVerb(_gpu!.OverlayHandle, "paste");
+            return;
+        }
+
+        if (keyCode is Keys.Left or Keys.Right or Keys.Up or Keys.Down or Keys.Home or Keys.End)
+        {
+            NavigateSelectionByKey(keyCode);
             return;
         }
 
         var selected = GetSelectedIconsSnapshot();
         if (selected.Count == 0) return;
 
-        if (key == Keys.Enter)
-        {
-            foreach (var ic in selected)
-            {
-                if (ic.ShellItem != null) DesktopShellService.OpenItem(ic.ShellItem);
-            }
-        }
-        else if (key == Keys.F2 && selected.Count == 1)
-        {
-            BeginInlineRename(selected[0]);
-        }
-        else if (key == Keys.Delete)
+        if (alt && keyCode == Keys.Enter)
         {
             var items = selected.Where(i => i.ShellItem != null).Select(i => i.ShellItem!).ToList();
             if (items.Count > 0)
             {
-                DesktopShellService.DeleteItems(_gpu!.OverlayHandle, items, permanent: shift);
+                DesktopShellService.InvokeItemVerb(_gpu!.OverlayHandle, items, "properties");
+            }
+            return;
+        }
+
+        if (keyCode == Keys.Enter)
+        {
+            foreach (var ic in selected)
+            {
+                if (ic.ShellItem != null)
+                {
+                    var si = ic.ShellItem;
+                    IntPtr owner = _gpu?.OverlayHandle ?? IntPtr.Zero;
+                    DesktopShellService.QueueShellVerbOnStaThread(() => DesktopShellService.OpenItem(si, owner));
+                }
             }
         }
-        else if (ctrl && key == Keys.C)
+        else if (keyCode == Keys.F2 && selected.Count == 1)
+        {
+            BeginInlineRename(selected[0]);
+        }
+        else if (keyCode == Keys.Delete)
+        {
+            var items = selected.Where(i => i.ShellItem != null).Select(i => i.ShellItem!).ToList();
+            if (items.Count > 0)
+            {
+                if (DesktopShellService.DeleteItems(_gpu!.OverlayHandle, items, permanent: shift))
+                {
+                    Interlocked.Exchange(ref _pendingRecycleBinRefresh, 1);
+                    ScheduleSpriteRefreshOnly(350);
+                }
+            }
+        }
+        else if (ctrl && keyCode == Keys.C)
         {
             var items = selected.Where(i => i.ShellItem != null).Select(i => i.ShellItem!).ToList();
             DesktopShellService.InvokeItemVerb(_gpu!.OverlayHandle, items, "copy");
         }
-        else if (ctrl && key == Keys.X)
+        else if (ctrl && keyCode == Keys.X)
         {
             var items = selected.Where(i => i.ShellItem != null).Select(i => i.ShellItem!).ToList();
             DesktopShellService.InvokeItemVerb(_gpu!.OverlayHandle, items, "cut");
         }
+    }
+
+    private void OnCanvasCharInput(char ch)
+    {
+        if (_disposed || _phase != DesktopPhase.CanvasActive || _renameForm != null) return;
+        if ((Control.ModifierKeys & (Keys.Control | Keys.Alt)) != 0) return;
+        if (char.IsWhiteSpace(ch) && string.IsNullOrEmpty(_typeAheadBuffer)) return;
+
+        long now = Environment.TickCount64;
+        bool expired = (now - _typeAheadLastTick) > 900;
+        _typeAheadLastTick = now;
+
+        bool repeatSingle = !expired && _typeAheadBuffer.Length == 1 &&
+            char.ToUpperInvariant(_typeAheadBuffer[0]) == char.ToUpperInvariant(ch);
+        string query = (expired || repeatSingle) ? ch.ToString() : (_typeAheadBuffer + ch);
+        _typeAheadBuffer = query;
+
+        TrackedIcon? match = null;
+        lock (_stateLock)
+        {
+            if (_icons.Count == 0) return;
+            var matches = _icons
+                .Where(ic => ic.DisplayName.StartsWith(query, StringComparison.CurrentCultureIgnoreCase))
+                .OrderBy(ic => ic.VirtualX)
+                .ThenBy(ic => ic.VirtualY)
+                .ToList();
+            if (matches.Count == 0) return;
+
+            if (repeatSingle && _selectedKeys.Count == 1)
+            {
+                string curKey = _selectedKeys.First();
+                int idx = matches.FindIndex(m => string.Equals(m.Key, curKey, StringComparison.OrdinalIgnoreCase));
+                match = matches[(idx + 1) % matches.Count];
+            }
+            else
+            {
+                match = matches[0];
+            }
+
+            _selectedKeys.Clear();
+            _selectedKeys.Add(match.Key);
+        }
+
+        if (match != null)
+        {
+            EnsureIconVisible(match);
+            RenderCurrentFrameInternal(_engine.CurrentViewportX);
+        }
+    }
+
+    private void NavigateSelectionByKey(Keys key)
+    {
+        TrackedIcon? next = null;
+        double vp = _engine.CurrentViewportX;
+
+        lock (_stateLock)
+        {
+            if (_icons.Count == 0) return;
+
+            if (key == Keys.Home)
+            {
+                next = _icons.OrderBy(i => i.VirtualX).ThenBy(i => i.VirtualY).First();
+            }
+            else if (key == Keys.End)
+            {
+                next = _icons.OrderByDescending(i => i.VirtualX).ThenByDescending(i => i.VirtualY).First();
+            }
+            else
+            {
+                TrackedIcon? current = null;
+                if (_selectedKeys.Count > 0)
+                {
+                    string firstKey = _selectedKeys.First();
+                    _iconsByKey.TryGetValue(firstKey, out current);
+                }
+
+                if (current == null)
+                {
+                    // Pick top-leftmost visible icon on current screen
+                    next = _icons
+                        .Select(ic => (Icon: ic, ScreenX: _engine.VirtualToScreenX(ic.VirtualX + ic.BoundsWidth * 0.5, vp)))
+                        .Where(x => x.ScreenX >= 0 && x.ScreenX <= _handles.ScreenWidth)
+                        .OrderBy(x => x.ScreenX)
+                        .ThenBy(x => x.Icon.VirtualY)
+                        .Select(x => x.Icon)
+                        .FirstOrDefault() ?? _icons[0];
+                }
+                else
+                {
+                    double bestScore = double.MaxValue;
+                    int totalW = _engine.TotalWidth;
+                    bool wrap = _settings.BoundaryMode == BoundaryMode.WrapAround;
+
+                    foreach (var cand in _icons)
+                    {
+                        if (ReferenceEquals(cand, current)) continue;
+                        double dx = wrap
+                            ? VirtualSpaceEngine.WrapSigned(cand.VirtualX - current.VirtualX, totalW)
+                            : (cand.VirtualX - current.VirtualX);
+                        double dy = cand.VirtualY - current.VirtualY;
+
+                        bool inDir = key switch
+                        {
+                            Keys.Right => dx > _iconSpacingX * 0.35,
+                            Keys.Left => dx < -_iconSpacingX * 0.35,
+                            Keys.Down => dy > _iconSpacingY * 0.35,
+                            Keys.Up => dy < -_iconSpacingY * 0.35,
+                            _ => false
+                        };
+                        if (!inDir) continue;
+
+                        double primary = (key is Keys.Left or Keys.Right) ? Math.Abs(dx) : Math.Abs(dy);
+                        double ortho = (key is Keys.Left or Keys.Right) ? Math.Abs(dy) : Math.Abs(dx);
+                        double score = primary + ortho * 3.0;
+                        if (score < bestScore)
+                        {
+                            bestScore = score;
+                            next = cand;
+                        }
+                    }
+                }
+            }
+
+            if (next != null)
+            {
+                _selectedKeys.Clear();
+                _selectedKeys.Add(next.Key);
+            }
+        }
+
+        if (next != null)
+        {
+            EnsureIconVisible(next);
+            RenderCurrentFrameInternal(_engine.CurrentViewportX);
+        }
+    }
+
+    private void EnsureIconVisible(TrackedIcon icon)
+    {
+        double vp = _engine.CurrentViewportX;
+        double screenLeft = _engine.VirtualToScreenX(icon.VirtualX + icon.ItemBoundsOffsetX + icon.BoundsWidth * 0.5, vp) - icon.BoundsWidth * 0.5;
+        if (screenLeft >= 0 && screenLeft + icon.BoundsWidth <= _handles.ScreenWidth) return;
+
+        double targetVp = icon.VirtualX - _handles.ScreenWidth * 0.35;
+        if (_settings.BoundaryMode == BoundaryMode.WrapAround)
+        {
+            targetVp = VirtualSpaceEngine.WrapPositive(targetVp, _engine.TotalWidth);
+            double maxRange = _engine.TotalWidth;
+            if (maxRange > 0) _engine.ScrollTo(targetVp / maxRange);
+        }
+        else
+        {
+            double maxScroll = Math.Max(1.0, _engine.TotalWidth - _handles.ScreenWidth);
+            _engine.ScrollTo(Math.Clamp(targetVp, 0.0, maxScroll) / maxScroll);
+        }
+    }
+
+    public void RefreshDesktopAsync()
+    {
+        if (_disposed || !_hasInitialized || _gpu == null) return;
+        // Preserve 100% native PrintWindow sprites when at default size; only do full unified rebuild if user zoomed icons.
+        if (_settings.DesktopIconSizePx > 0)
+        {
+            Interlocked.Exchange(ref _pendingFullRebuild, 1);
+        }
+        Interlocked.Exchange(ref _pendingRecycleBinRefresh, 1);
+        ScheduleFsSync(10);
     }
 
     private void OnCanvasCaptureLost()
@@ -1102,11 +1392,37 @@ public sealed class DesktopIconDriver : IDisposable
             return;
         }
 
+        // If external files were dropped directly onto a folder or Recycle Bin icon, route to that target!
+        var hitTarget = HitTestIconAtScreenPoint(dropPt);
+        if (hitTarget?.ShellItem != null)
+        {
+            if (hitTarget.ShellItem.IsFolder && !string.IsNullOrEmpty(hitTarget.ShellItem.FullPath))
+            {
+                DebugLogger.Log("DropIn", $"External drop of {files.Length} file(s) into folder '{hitTarget.DisplayName}' copy={copy}");
+                DesktopShellService.MoveOrCopyFilesToFolder(_gpu!.OverlayHandle, files, hitTarget.ShellItem.FullPath, copy);
+                return;
+            }
+            if (hitTarget.ShellItem.IsRecycleBin && !copy)
+            {
+                var delItems = files.Where(f => !string.IsNullOrEmpty(f))
+                    .Select(f => new DesktopShellItem { FullPath = f }).ToList();
+                if (delItems.Count > 0)
+                {
+                    DebugLogger.Log("DropIn", $"External drop of {delItems.Count} file(s) into Recycle Bin");
+                    DesktopShellService.DeleteItems(_gpu!.OverlayHandle, delItems, permanent: false);
+                    return;
+                }
+            }
+        }
+
         string desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
 
         // Remember where user dropped so FileSystemWatcher places the new icons right here!
-        _pendingExternalDropVirtualPt = new Point((int)Math.Round(_engine.ScreenToVirtualX(dropPt.X)), dropPt.Y);
-        _pendingDropExpireTick = Environment.TickCount64 + 3000;
+        lock (_stateLock)
+        {
+            _pendingExternalDropVirtualPt = new Point((int)Math.Round(_engine.ScreenToVirtualX(dropPt.X)), dropPt.Y);
+            _pendingDropExpireTick = Environment.TickCount64 + 3000;
+        }
 
         DebugLogger.Log("DropIn", $"External drop of {files.Length} file(s) @ ({dropPt.X},{dropPt.Y}) copy={copy}");
         DesktopShellService.MoveOrCopyFilesToFolder(_gpu!.OverlayHandle, files, desktopDir, copy);
@@ -1342,6 +1658,8 @@ public sealed class DesktopIconDriver : IDisposable
     {
         if (_gpu == null) return;
         var hit = HitTestIconAtScreenPoint(pt);
+        // TrackPopupMenuEx / CMINVOKECOMMANDINFOEX require screen coordinates (convert from canvas client coordinates).
+        var screenPt = new Point(pt.X + _handles.MonitorLeft, pt.Y + _handles.MonitorTop);
 
         if (hit != null)
         {
@@ -1353,22 +1671,222 @@ public sealed class DesktopIconDriver : IDisposable
                 DesktopShellService.ShowItemContextMenu(
                     _gpu.OverlayHandle,
                     items,
-                    pt,
+                    screenPt,
                     onRenameRequested: () => BeginInlineRename(renameTarget),
                     installMenuMsgHook: hook => _gpu.InstallMenuMessageHook(hook));
                 return;
             }
         }
 
-        // Empty desktop -> native Windows Desktop background context menu!
-        _pendingExternalDropVirtualPt = new Point((int)Math.Round(_engine.ScreenToVirtualX(pt.X)), pt.Y);
-        _pendingDropExpireTick = Environment.TickCount64 + 60000;
+        // Empty desktop -> native Windows Desktop background context menu with working View / Sort / Refresh!
+        lock (_stateLock)
+        {
+            _pendingExternalDropVirtualPt = new Point((int)Math.Round(_engine.ScreenToVirtualX(pt.X)), pt.Y);
+            _pendingDropExpireTick = Environment.TickCount64 + 60000;
+        }
+        var canvasMenu = new DesktopShellService.BackgroundMenuCallbacks(
+            IsChinese: !string.Equals(_settings.UiLanguage, "en", StringComparison.OrdinalIgnoreCase),
+            CurrentSizePreset: GetCurrentIconSizePreset(),
+            OnSetIconSize: SetDesktopIconSizePreset,
+            OnSort: SortDesktopIcons,
+            OnRefresh: RefreshDesktopAsync);
         DesktopShellService.ShowBackgroundContextMenu(
             _gpu.OverlayHandle,
-            pt,
-            installMenuMsgHook: hook => _gpu.InstallMenuMessageHook(hook));
+            screenPt,
+            installMenuMsgHook: hook => _gpu.InstallMenuMessageHook(hook),
+            canvasMenu: canvasMenu);
         // Reset 8s creation window AFTER menu closes so lingering in submenu never expires the target spot!
-        _pendingDropExpireTick = Environment.TickCount64 + 8000;
+        lock (_stateLock) _pendingDropExpireTick = Environment.TickCount64 + 8000;
+    }
+
+    private DesktopShellService.DesktopIconSizePreset GetCurrentIconSizePreset()
+    {
+        uint dpi = _handles.Dpi > 0 ? _handles.Dpi : 96u;
+        GetDesktopIconMetrics(out int px, out _, out _);
+        int smallThreshold = (int)Math.Round(50.0 * dpi / 96.0);
+        int largeThreshold = (int)Math.Round(80.0 * dpi / 96.0);
+        if (px <= smallThreshold) return DesktopShellService.DesktopIconSizePreset.Small;
+        if (px >= largeThreshold) return DesktopShellService.DesktopIconSizePreset.Large;
+        return DesktopShellService.DesktopIconSizePreset.Medium;
+    }
+
+    private void SetDesktopIconSizePreset(DesktopShellService.DesktopIconSizePreset preset)
+    {
+        uint dpi = _handles.Dpi > 0 ? _handles.Dpi : 96u;
+        int targetPx = preset switch
+        {
+            DesktopShellService.DesktopIconSizePreset.Small => (int)Math.Round(36.0 * dpi / 96.0),
+            DesktopShellService.DesktopIconSizePreset.Large => (int)Math.Round(96.0 * dpi / 96.0),
+            _ => DesktopShellService.LastQueriedDesktopIconSizePx > 0
+                ? DesktopShellService.LastQueriedDesktopIconSizePx
+                : (int)Math.Round(64.0 * dpi / 96.0)
+        };
+        SetDesktopIconSizePx(targetPx, debounceMs: 10);
+    }
+
+    private void SetDesktopIconSizePx(int iconPx, int debounceMs)
+    {
+        iconPx = Math.Clamp(iconPx, 32, 144);
+        _settings.DesktopIconSizePx = iconPx;
+        _settings.Save();
+        ApplyIconSizeMetrics(iconPx, resnapIcons: true);
+        SaveVirtualLayoutSnapshot();
+        Interlocked.Exchange(ref _pendingFullRebuild, 1);
+        ScheduleSpriteRefreshOnly(debounceMs);
+    }
+
+    private void ApplyIconSizeMetrics(int iconPx, bool resnapIcons)
+    {
+        uint dpi = _handles.Dpi > 0 ? _handles.Dpi : 96u;
+        int padW = (int)Math.Round(24.0 * dpi / 96.0);
+        int textAreaH = (int)Math.Round(50.0 * dpi / 96.0);
+        int cellW = Math.Max(68, iconPx + padW);
+        int cellH = Math.Max(84, iconPx + textAreaH);
+        int spacingX = Math.Max(cellW, (int)Math.Round(cellW * 1.04));
+        int spacingY = Math.Max(cellH + 10, (int)Math.Round(cellH * 1.08));
+
+        lock (_stateLock)
+        {
+            int oldSpacingX = Math.Max(48, _iconSpacingX);
+            int oldSpacingY = Math.Max(48, _iconSpacingY);
+            _desktopIconSizePx = iconPx;
+            _medianBoundsWidth = cellW;
+            _medianBoundsHeight = cellH;
+            _iconSpacingX = spacingX;
+            _iconSpacingY = spacingY;
+
+            var occupied = resnapIcons ? new HashSet<(int col, int row)>() : null;
+            foreach (var ic in _icons)
+            {
+                ic.BoundsWidth = cellW;
+                ic.BoundsHeight = cellH;
+                if (occupied != null)
+                {
+                    int col = (int)Math.Round((ic.VirtualX - _gridOriginX) / oldSpacingX);
+                    int row = (int)Math.Round((ic.VirtualY - _gridOriginY) / (double)oldSpacingY);
+                    (col, row) = FindNearestFreeCell(col, row, occupied);
+                    occupied.Add((col, row));
+
+                    double vx = _gridOriginX + col * _iconSpacingX;
+                    if (_settings.BoundaryMode == BoundaryMode.WrapAround)
+                    {
+                        vx = VirtualSpaceEngine.WrapPositive(vx, _engine.TotalWidth);
+                    }
+                    ic.VirtualX = vx;
+                    ic.VirtualY = ClampToVisibleY(_gridOriginY + row * _iconSpacingY);
+                }
+            }
+        }
+    }
+
+    public void SortDesktopIcons(DesktopShellService.DesktopSortMode mode)
+    {
+        lock (_stateLock)
+        {
+            if (_icons.Count == 0) return;
+
+            var metadata = new Dictionary<TrackedIcon, (bool IsSpecial, bool IsFolder, DateTime ModifiedUtc, string Ext, long Size)>(_icons.Count);
+            foreach (var ic in _icons)
+            {
+                string? path = ic.ShellItem?.FullPath;
+                bool isSpecial = string.IsNullOrEmpty(path);
+                bool isFolder = ic.ShellItem?.IsFolder == true;
+                DateTime mod = DateTime.MinValue;
+                string ext = string.Empty;
+                long size = 0;
+
+                if (!isSpecial && path != null)
+                {
+                    try
+                    {
+                        if (isFolder)
+                        {
+                            mod = Directory.GetLastWriteTimeUtc(path);
+                        }
+                        else if (File.Exists(path))
+                        {
+                            var fi = new FileInfo(path);
+                            mod = fi.LastWriteTimeUtc;
+                            ext = fi.Extension;
+                            size = fi.Length;
+                        }
+                    }
+                    catch { }
+                }
+                metadata[ic] = (isSpecial, isFolder, mod, ext, size);
+            }
+
+            IOrderedEnumerable<TrackedIcon> ordered = _icons
+                .OrderByDescending(i => metadata[i].IsSpecial)
+                .ThenByDescending(i => metadata[i].IsFolder);
+
+            ordered = mode switch
+            {
+                DesktopShellService.DesktopSortMode.DateModified => ordered
+                    .ThenByDescending(i => metadata[i].ModifiedUtc)
+                    .ThenBy(i => i.DisplayName, StringComparer.CurrentCultureIgnoreCase),
+                DesktopShellService.DesktopSortMode.ItemType => ordered
+                    .ThenBy(i => metadata[i].Ext, StringComparer.CurrentCultureIgnoreCase)
+                    .ThenBy(i => i.DisplayName, StringComparer.CurrentCultureIgnoreCase),
+                DesktopShellService.DesktopSortMode.Size => ordered
+                    .ThenByDescending(i => metadata[i].Size)
+                    .ThenBy(i => i.DisplayName, StringComparer.CurrentCultureIgnoreCase),
+                _ => ordered.ThenBy(i => i.DisplayName, StringComparer.CurrentCultureIgnoreCase)
+            };
+
+            var sorted = ordered.ToList();
+            int workBottomLocal = (_handles.WorkTop - _handles.MonitorTop) + _handles.WorkHeight;
+            int maxRows = Math.Max(1, (workBottomLocal - _gridOriginY) / _iconSpacingY);
+            int totalCols = Math.Max(1, _engine.TotalWidth / _iconSpacingX);
+
+            int col = 0, row = 0;
+            foreach (var ic in sorted)
+            {
+                int safeCol = _settings.BoundaryMode == BoundaryMode.WrapAround
+                    ? (col % totalCols)
+                    : Math.Min(col, totalCols - 1);
+                double vx = _gridOriginX + safeCol * _iconSpacingX;
+                if (_settings.BoundaryMode == BoundaryMode.WrapAround)
+                {
+                    vx = VirtualSpaceEngine.WrapPositive(vx, _engine.TotalWidth);
+                }
+                ic.VirtualX = vx;
+                ic.VirtualY = ClampToVisibleY(_gridOriginY + row * _iconSpacingY);
+
+                row++;
+                if (row >= maxRows)
+                {
+                    row = 0;
+                    col++;
+                }
+            }
+        }
+
+        SaveVirtualLayoutSnapshot();
+        if (_phase == DesktopPhase.CanvasActive)
+        {
+            RenderCurrentFrameInternal(_engine.CurrentViewportX);
+        }
+        DebugLogger.Log("Sort", $"Sorted {_icons.Count} desktop icons by {mode}");
+    }
+
+    private void GetDesktopIconMetrics(out int iconSizePx, out int topPad, out int textTopRel)
+    {
+        uint dpi = _handles.Dpi > 0 ? _handles.Dpi : 96u;
+        int cellW = Math.Max(48, _medianBoundsWidth > 0 ? _medianBoundsWidth : _iconSpacingX);
+        // Priority: user override (_settings.DesktopIconSizePx) -> native Explorer size -> DPI default.
+        // IFolderView2::GetViewModeAndIconSize already returns physical pixels (Explorer is PerMonitorV2-aware).
+        int queriedPx = DesktopShellService.LastQueriedDesktopIconSizePx;
+        int computedPx = _settings.DesktopIconSizePx > 0
+            ? _settings.DesktopIconSizePx
+            : (queriedPx > 0
+                ? queriedPx
+                : (_desktopIconSizePx > 0 ? _desktopIconSizePx : (int)Math.Round(48.0 * dpi / 96.0)));
+        iconSizePx = Math.Clamp(computedPx, 24, Math.Min(256, Math.Max(24, cellW - 4)));
+        _desktopIconSizePx = iconSizePx;
+        topPad = Math.Max(2, (int)Math.Round(3.0 * dpi / 96.0));
+        int labelGap = Math.Max(3, (int)Math.Round(4.0 * dpi / 96.0));
+        textTopRel = topPad + iconSizePx + labelGap;
     }
 
     private void BeginInlineRename(TrackedIcon icon)
@@ -1376,29 +1894,46 @@ public sealed class DesktopIconDriver : IDisposable
         if (icon.ShellItem == null || _gpu == null) return;
         CloseRenameBox();
 
+        uint dpi = _handles.Dpi > 0 ? _handles.Dpi : 96u;
+        GetDesktopIconMetrics(out _, out _, out int textTopRel);
+
         double vp = _engine.CurrentViewportX;
-        double sx = _engine.VirtualToScreenX(icon.VirtualX, vp);
-        int left = (int)Math.Round(sx + icon.ItemBoundsOffsetX);
-        int top = icon.VirtualY + icon.ItemBoundsOffsetY + Math.Max(48, icon.BoundsHeight - 44);
-        int width = Math.Max(100, icon.BoundsWidth + 16);
+        int cellLeft = (int)Math.Round(_engine.VirtualToScreenX(icon.VirtualX + icon.ItemBoundsOffsetX + icon.BoundsWidth * 0.5, vp) - icon.BoundsWidth * 0.5) + _handles.MonitorLeft;
+        int cellTop = icon.VirtualY + icon.ItemBoundsOffsetY + _handles.MonitorTop;
+        int cellCenterX = cellLeft + icon.BoundsWidth / 2;
+
+        // Hide the underlying sprite label while editing so the old text never peeks out around/under the edit box!
+        lock (_stateLock) _renamingKey = icon.Key;
+        if (_phase == DesktopPhase.CanvasActive)
+        {
+            RenderCurrentFrameInternal(vp);
+        }
 
         _renameFont?.Dispose();
-        _renameFont = new Font("Segoe UI", 9.5f);
+        float fontPx = (float)(12.0 * dpi / 96.0);
+        _renameFont = new Font(DesktopShellService.GetDesktopIconTitleFontName(dpi), fontPx, FontStyle.Regular, GraphicsUnit.Pixel);
         var tb = new TextBox
         {
             Text = icon.ShellItem.EditingName,
-            BorderStyle = BorderStyle.FixedSingle,
+            BorderStyle = BorderStyle.None,
+            BackColor = Color.White,
+            ForeColor = Color.Black,
+            Multiline = true,
+            WordWrap = true,
+            AcceptsReturn = false,
             TextAlign = HorizontalAlignment.Center,
             Font = _renameFont,
-            Dock = DockStyle.Fill
+            Dock = DockStyle.Fill,
+            Margin = Padding.Empty
         };
 
+        long openTick = Environment.TickCount64;
         bool committed = false;
         void Commit(bool save)
         {
             if (committed) return;
             committed = true;
-            string newText = tb.Text.Trim();
+            string newText = tb.Text.Replace("\r", "").Replace("\n", "").Trim();
             CloseRenameBox();
             if (save && !string.IsNullOrEmpty(newText) && newText != icon.ShellItem.EditingName)
             {
@@ -1419,40 +1954,139 @@ public sealed class DesktopIconDriver : IDisposable
                         }
                     }
                     _gpu.RenameSpriteKey(oldKey, newKey);
-                    byte[]? bgra = DesktopShellService.RenderFallbackSpriteBgra(icon.ShellItem, icon.BoundsWidth, icon.BoundsHeight, _handles.Dpi);
-                    if (bgra != null)
-                    {
-                        _gpu.UploadSpriteBgra(newKey, bgra, icon.BoundsWidth, icon.BoundsHeight);
-                    }
+                    RenderAndUploadIconSprite(icon);
                     SaveVirtualLayoutSnapshot();
-                    RenderCurrentFrameInternal(_engine.CurrentViewportX);
+                    if (_phase == DesktopPhase.CanvasActive)
+                    {
+                        RenderCurrentFrameInternal(_engine.CurrentViewportX);
+                    }
                 }
             }
         }
 
-        tb.KeyDown += (_, e) =>
-        {
-            if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Commit(true); }
-            else if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; Commit(false); }
-        };
-        tb.LostFocus += (_, _) => Commit(true);
-
-        _renameForm = new Form
+        var form = new Form
         {
             FormBorderStyle = FormBorderStyle.None,
             ShowInTaskbar = false,
             StartPosition = FormStartPosition.Manual,
             TopMost = true,
-            Bounds = new Rectangle(Math.Clamp(left - 8, 4, _handles.ScreenWidth - width - 4), Math.Clamp(top, 4, _handles.WorkHeight - 30), width, 26)
+            AutoScaleMode = AutoScaleMode.None,
+            BackColor = Color.FromArgb(68, 68, 68), // Crisp 1px native Explorer dark gray frame around white edit box
+            Margin = Padding.Empty,
+            Padding = new Padding(1)
         };
-        _renameForm.Controls.Add(tb);
-        _renameForm.Show();
+        // Force handle creation BEFORE sizing so PerMonitorV2 never scales Bounds by 1.25x.
+        IntPtr handle = form.Handle;
+        form.Controls.Add(tb);
+
+        var hwndTopMost = new IntPtr(-1);
+        int maxBoxW = Math.Clamp(Math.Max(icon.BoundsWidth + 16, 110), 96, Math.Max(110, _handles.WorkWidth - 8));
+        int minBoxW = Math.Max(46, (int)Math.Round(42.0 * dpi / 96.0));
+        int singleLineH = Math.Max(18, TextRenderer.MeasureText("Ag", _renameFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Height + 4);
+
+        void UpdateRenameBoxBounds(bool showWindow)
+        {
+            if (form.IsDisposed) return;
+            string txt = string.IsNullOrEmpty(tb.Text) ? " " : tb.Text;
+            var singleSz = TextRenderer.MeasureText(txt, _renameFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.SingleLine);
+            int innerW = Math.Clamp(singleSz.Width + 10, minBoxW, maxBoxW);
+            var wrappedSz = TextRenderer.MeasureText(txt, _renameFont, new Size(Math.Max(20, innerW - 4), int.MaxValue),
+                TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
+            int maxInnerH = singleLineH * 4;
+            int innerH = Math.Clamp(wrappedSz.Height + 4, singleLineH, maxInnerH);
+            int width = innerW + 2;
+            int height = innerH + 2;
+
+            int minX = _handles.WorkLeft + 4;
+            int maxX = Math.Max(minX, _handles.WorkRight - width - 4);
+            int minY = _handles.WorkTop + 4;
+            int maxY = Math.Max(minY, _handles.WorkBottom - height - 4);
+            int left = Math.Clamp(cellCenterX - width / 2, minX, maxX);
+            int top = Math.Clamp(cellTop + textTopRel - 1, minY, maxY);
+
+            uint flags = Win32.SWP_NOACTIVATE | (showWindow ? Win32.SWP_SHOWWINDOW : 0u);
+            Win32.SetWindowPos(handle, hwndTopMost, left, top, width, height, flags);
+        }
+
+        tb.TextChanged += (_, _) => UpdateRenameBoxBounds(showWindow: false);
+        tb.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Commit(true); }
+            else if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; Commit(false); }
+        };
+        tb.LostFocus += (_, _) =>
+        {
+            // Short grace period prevents menu-close / activation bounce from instantly committing & closing the box.
+            if (Environment.TickCount64 - openTick < 250) return;
+            Commit(true);
+        };
+
+        _renameForm = form;
+        UpdateRenameBoxBounds(showWindow: false);
+        form.Show();
+        UpdateRenameBoxBounds(showWindow: true);
+        form.Activate();
         tb.Focus();
         tb.SelectAll();
+
+        // Match Explorer inline rename: highlight only the base name when the visible editing text actually includes
+        // the file's real extension (avoids mis-truncating names like "Report.v2" when Windows hides known extensions).
+        void SelectEditingRange()
+        {
+            string full = tb.Text;
+            string realExt = !icon.ShellItem.IsFolder && !string.IsNullOrEmpty(icon.ShellItem.FullPath)
+                ? Path.GetExtension(icon.ShellItem.FullPath)
+                : string.Empty;
+            if (!string.IsNullOrEmpty(realExt) &&
+                full.Length > realExt.Length &&
+                full.EndsWith(realExt, StringComparison.OrdinalIgnoreCase))
+            {
+                tb.Select(0, full.Length - realExt.Length);
+            }
+            else
+            {
+                tb.SelectAll();
+            }
+        }
+
+        SelectEditingRange();
+
+        // Ensure focus lands on the edit box even after a context-menu close finishes unwinding.
+        form.BeginInvoke(new Action(() =>
+        {
+            if (committed || form.IsDisposed || _renameForm != form) return;
+            if (!form.ContainsFocus)
+            {
+                form.Activate();
+                tb.Focus();
+            }
+            SelectEditingRange();
+        }));
+    }
+
+    private void RenderAndUploadIconSprite(TrackedIcon icon)
+    {
+        if (_gpu == null || icon.ShellItem == null) return;
+        GetDesktopIconMetrics(out int iconSizePx, out _, out _);
+        byte[]? bgra = DesktopShellService.RenderFallbackSpriteBgra(icon.ShellItem, icon.BoundsWidth, icon.BoundsHeight, _handles.Dpi, iconSizePx);
+        if (bgra != null)
+        {
+            _gpu.UploadSpriteBgra(icon.Key, bgra, icon.BoundsWidth, icon.BoundsHeight);
+        }
+        if (_gpu.TryGetSprite(icon.Key, out var sp))
+        {
+            lock (_stateLock) icon.CachedSprite = sp;
+        }
     }
 
     private void CloseRenameBox()
     {
+        bool hadRenaming;
+        lock (_stateLock)
+        {
+            hadRenaming = _renamingKey != null;
+            _renamingKey = null;
+        }
         if (_renameForm != null)
         {
             var f = _renameForm;
@@ -1462,6 +2096,10 @@ public sealed class DesktopIconDriver : IDisposable
         }
         _renameFont?.Dispose();
         _renameFont = null;
+        if (hadRenaming && _phase == DesktopPhase.CanvasActive)
+        {
+            RenderCurrentFrameInternal(_engine.CurrentViewportX);
+        }
     }
 
     #endregion
@@ -1483,21 +2121,41 @@ public sealed class DesktopIconDriver : IDisposable
             var w = new FileSystemWatcher(path)
             {
                 IncludeSubdirectories = false,
-                // Omit LastWrite to prevent download/autosave storms triggering full desktop Shell re-enumerations
-                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName
+                // LastWrite only queues a per-file thumbnail refresh (1.2s debounced), never full Shell re-enumeration!
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite
             };
-            FileSystemEventHandler onChange = (_, _) => _fsSyncDebounceTimer.Change(180, Timeout.Infinite);
+            FileSystemEventHandler onCreated = (_, _) => ScheduleFsSync(180);
+            FileSystemEventHandler onDeleted = (_, _) =>
+            {
+                Interlocked.Exchange(ref _pendingRecycleBinRefresh, 1);
+                ScheduleFsSync(180);
+            };
+            FileSystemEventHandler onModified = (_, e) =>
+            {
+                if (!string.IsNullOrEmpty(e.FullPath))
+                {
+                    _dirtySpritePaths[e.FullPath] = 1;
+                    ScheduleSpriteRefreshOnly(1200);
+                }
+            };
             RenamedEventHandler onRename = (_, e) =>
             {
                 if (!string.IsNullOrEmpty(e.OldFullPath) && !string.IsNullOrEmpty(e.FullPath))
                 {
                     _pendingRenames.Enqueue((e.OldFullPath, e.FullPath));
                 }
-                _fsSyncDebounceTimer.Change(180, Timeout.Infinite);
+                ScheduleFsSync(180);
             };
-            w.Created += onChange;
-            w.Deleted += onChange;
+            w.Created += onCreated;
+            w.Deleted += onDeleted;
+            w.Changed += onModified;
             w.Renamed += onRename;
+            w.Error += (_, _) =>
+            {
+                // Watcher buffer overflow: do a full resync on the next debounce tick and clear stale ignore list.
+                lock (_stateLock) _ignoredHiddenShellKeys.Clear();
+                ScheduleFsSync(300);
+            };
             w.EnableRaisingEvents = true;
             return w;
         }
@@ -1519,8 +2177,8 @@ public sealed class DesktopIconDriver : IDisposable
     {
         if (_disposed || !_hasInitialized || _gpu == null) return;
 
-        var freshShell = DesktopShellService.EnumerateDesktopItems();
-        if (freshShell.Count == 0) return;
+        var freshShell = DesktopShellService.TryEnumerateDesktopItems();
+        if (freshShell == null) return;
 
         var freshByKey = new Dictionary<string, DesktopShellItem>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in freshShell) freshByKey[item.Key] = item;
@@ -1550,17 +2208,21 @@ public sealed class DesktopIconDriver : IDisposable
                 }
             }
 
-            // Remove deleted filesystem icons (keep virtual icons only if still present in freshShell)
+            // Remove deleted filesystem icons (preserve #dup-suffixed keys if their canonical key is still present)
             for (int i = _icons.Count - 1; i >= 0; i--)
             {
                 var ic = _icons[i];
-                if (freshByKey.TryGetValue(ic.Key, out var updated))
+                string lookupKey = ic.Key;
+                int dupIdx = lookupKey.IndexOf("#dup", StringComparison.Ordinal);
+                if (dupIdx > 0) lookupKey = lookupKey[..dupIdx];
+                if (freshByKey.TryGetValue(lookupKey, out var updated))
                 {
                     ic.ShellItem = updated;
                     if (!string.Equals(ic.DisplayName, updated.DisplayName, StringComparison.Ordinal))
                     {
                         ic.DisplayName = updated.DisplayName;
                         newlyAdded.Add(ic);
+                        changed = true;
                     }
                     liveKeys.Add(ic.Key);
                 }
@@ -1625,12 +2287,7 @@ public sealed class DesktopIconDriver : IDisposable
         {
             foreach (var ic in newlyAdded)
             {
-                if (ic.ShellItem == null) continue;
-                byte[]? bgra = DesktopShellService.RenderFallbackSpriteBgra(ic.ShellItem, ic.BoundsWidth, ic.BoundsHeight, _handles.Dpi);
-                if (bgra != null)
-                {
-                    _gpu.UploadSpriteBgra(ic.Key, bgra, ic.BoundsWidth, ic.BoundsHeight);
-                }
+                RenderAndUploadIconSprite(ic);
             }
         }
 
@@ -1649,8 +2306,16 @@ public sealed class DesktopIconDriver : IDisposable
 
     #region Rendering & Hit-Testing Helpers
 
-    private void RenderCurrentFrameInternal(double viewportX)
+    private void RenderCurrentFrameInternal(double viewportX, bool allowDirect = false)
     {
+        // UltraSmooth: UI thread / background sync thread never execute GPU draw calls directly
+        // except during synchronous canvas activation/recapture (allowDirect: true) to guarantee 0-frame blank.
+        if (!allowDirect && !FrameConductor.IsConductorThread && FrameConductor.Active != null)
+        {
+            FrameConductor.Active.RequestRender();
+            return;
+        }
+
         if (_gpu == null || _disposed) return;
 
         // Serialize reusable scratch buffers across RenderLoop, UI input thread, and STA sync thread (P0-2)
@@ -1662,35 +2327,51 @@ public sealed class DesktopIconDriver : IDisposable
             _backdropBoxesBuffer.Clear();
 
             double renderVp = _gpu.PixelSnapPointSample ? Math.Round(viewportX) : viewportX;
-            bool isDragging = _pointerMode == PointerMode.DraggingIcons;
-            int dragDx = _currentPt.X - _pressPt.X;
-            int dragDy = _currentPt.Y - _pressPt.Y;
-
             DesktopGpuRenderer.UiBoxItem? marquee = null;
-            if (_pointerMode == PointerMode.Marquee)
-            {
-                float mx = Math.Min(_pressPt.X, _currentPt.X);
-                float my = Math.Min(_pressPt.Y, _currentPt.Y);
-                float mw = Math.Abs(_currentPt.X - _pressPt.X);
-                float mh = Math.Abs(_currentPt.Y - _pressPt.Y);
-                if (mw > 2 && mh > 2)
-                {
-                    marquee = new DesktopGpuRenderer.UiBoxItem(mx, my, mw, mh, MarqueeFill, MarqueeBorder, 1f);
-                }
-            }
 
             lock (_stateLock)
             {
+                var mode = _pointerMode;
+                Point pressPt = _pressPt;
+                Point currentPt = _currentPt;
+                double dragStartVp = _dragStartViewportX;
+                string? hoveredKey = _hoveredKey;
+                string? dropTargetKey = _dropTargetKey;
+                string? renamingKey = _renamingKey;
+                GetDesktopIconMetrics(out _, out _, out int renameLabelTopRel);
+
+                bool isDragging = mode == PointerMode.DraggingIcons;
+                int dragDx = currentPt.X - pressPt.X;
+                int dragDy = currentPt.Y - pressPt.Y;
+
+                if (mode == PointerMode.Marquee)
+                {
+                    float mx = Math.Min(pressPt.X, currentPt.X);
+                    float my = Math.Min(pressPt.Y, currentPt.Y);
+                    float mw = Math.Abs(currentPt.X - pressPt.X);
+                    float mh = Math.Abs(currentPt.Y - pressPt.Y);
+                    if (mw > 2 && mh > 2)
+                    {
+                        marquee = new DesktopGpuRenderer.UiBoxItem(mx, my, mw, mh, MarqueeFill, MarqueeBorder, 1f);
+                    }
+                }
+
                 for (int i = 0; i < _icons.Count; i++)
                 {
                     var ic = _icons[i];
-                    if (!_gpu.TryGetSprite(ic.Key, out var sprite) || sprite == null) continue;
+                    var sprite = ic.CachedSprite;
+                    if (sprite == null)
+                    {
+                        if (!_gpu.TryGetSprite(ic.Key, out sprite) || sprite == null) continue;
+                        ic.CachedSprite = sprite;
+                    }
 
                     bool isSelected = _selectedKeys.Contains(ic.Key);
-                    bool isHovered = string.Equals(ic.Key, _hoveredKey, StringComparison.OrdinalIgnoreCase);
-                    bool isDropTarget = string.Equals(ic.Key, _dropTargetKey, StringComparison.OrdinalIgnoreCase);
+                    bool isHovered = string.Equals(ic.Key, hoveredKey, StringComparison.OrdinalIgnoreCase);
+                    bool isDropTarget = string.Equals(ic.Key, dropTargetKey, StringComparison.OrdinalIgnoreCase);
 
-                    double cellScreenLeft = _engine.VirtualToScreenX(ic.VirtualX + ic.ItemBoundsOffsetX + ic.BoundsWidth * 0.5, renderVp) - ic.BoundsWidth * 0.5;
+                    // Use cell center consistently with HitTestIconAtScreenPoint / UpdateMarqueeSelection so WrapAround seams align 1:1.
+                    double cellScreenLeft = Math.Round(_engine.VirtualToScreenX(ic.VirtualX + ic.ItemBoundsOffsetX + ic.BoundsWidth * 0.5, renderVp) - ic.BoundsWidth * 0.5);
                     int cellScreenTop = ic.VirtualY + ic.ItemBoundsOffsetY;
                     bool visible = cellScreenLeft + ic.BoundsWidth > 0 && cellScreenLeft < _handles.ScreenWidth;
 
@@ -1715,11 +2396,41 @@ public sealed class DesktopIconDriver : IDisposable
                                 HoverFill, HoverBorder, 1f));
                         }
 
-                        double virtLeft = ic.VirtualX + ic.ItemBoundsOffsetX + sprite.OffsetFromItemLeft;
+                        double virtLeft = cellScreenLeft + sprite.OffsetFromItemLeft;
                         int screenY = ic.VirtualY + ic.ItemBoundsOffsetY + sprite.OffsetFromItemTop;
                         float alpha = (isDragging && isSelected) ? 0.35f : 1.0f;
 
-                        _drawItemsBuffer.Add(new DesktopGpuRenderer.SpriteDrawItem(sprite, virtLeft, screenY, alpha));
+                        // While inline-renaming this icon, crop out its old label region so only the icon graphic shows above the edit box.
+                        DesktopGpuRenderer.CachedSprite drawSprite = sprite;
+                        if (renamingKey != null && string.Equals(ic.Key, renamingKey, StringComparison.OrdinalIgnoreCase))
+                        {
+                            int cropH = Math.Clamp(renameLabelTopRel - sprite.OffsetFromItemTop - 1, 16, sprite.Height);
+                            if (cropH < sprite.Height)
+                            {
+                                float frac = cropH / (float)sprite.Height;
+                                drawSprite = new DesktopGpuRenderer.CachedSprite
+                                {
+                                    Key = sprite.Key,
+                                    AtlasPage = sprite.AtlasPage,
+                                    AtlasX = sprite.AtlasX,
+                                    AtlasY = sprite.AtlasY,
+                                    Width = sprite.Width,
+                                    Height = cropH,
+                                    OffsetFromItemLeft = sprite.OffsetFromItemLeft,
+                                    OffsetFromItemTop = sprite.OffsetFromItemTop,
+                                    ItemBoundsWidth = sprite.ItemBoundsWidth,
+                                    ItemBoundsHeight = sprite.ItemBoundsHeight,
+                                    WasFullyInsideOnCapture = sprite.WasFullyInsideOnCapture,
+                                    U0 = sprite.U0,
+                                    V0 = sprite.V0,
+                                    U1 = sprite.U1,
+                                    V1 = sprite.V0 + (sprite.V1 - sprite.V0) * frac
+                                };
+                            }
+                        }
+
+                        // Pre-mapped integer screen-space sprite position -> identical pixel grid & step timing as windows.
+                        _drawItemsBuffer.Add(new DesktopGpuRenderer.SpriteDrawItem(drawSprite, virtLeft, screenY, alpha, IsScreenSpace: true));
                     }
 
                     // Floating 320Hz drag ghost follows cursor seamlessly even across edge-scrolled screens!
@@ -1727,7 +2438,7 @@ public sealed class DesktopIconDriver : IDisposable
                     {
                         double origScreenLeft = _engine.VirtualToScreenX(
                             ic.VirtualX + ic.ItemBoundsOffsetX + sprite.OffsetFromItemLeft + sprite.Width * 0.5,
-                            _dragStartViewportX) - sprite.Width * 0.5;
+                            dragStartVp) - sprite.Width * 0.5;
                         int origScreenTop = ic.VirtualY + ic.ItemBoundsOffsetY + sprite.OffsetFromItemTop;
                         _dragGhostBuffer.Add(new DesktopGpuRenderer.SpriteDrawItem(
                             sprite,
@@ -1812,14 +2523,16 @@ public sealed class DesktopIconDriver : IDisposable
 
     private int SnapRow(int virtualY)
     {
-        int maxRows = Math.Max(1, (_handles.WorkHeight - _gridOriginY) / _iconSpacingY);
+        int workBottomLocal = (_handles.WorkTop - _handles.MonitorTop) + _handles.WorkHeight;
+        int maxRows = Math.Max(1, (workBottomLocal - _gridOriginY) / _iconSpacingY);
         int row = (int)Math.Round((virtualY - _gridOriginY) / (double)_iconSpacingY);
         return Math.Clamp(row, 0, maxRows - 1);
     }
 
     private (int col, int row) FindNearestFreeCell(int targetCol, int targetRow, HashSet<(int col, int row)> occupied)
     {
-        int maxRows = Math.Max(1, (_handles.WorkHeight - _gridOriginY) / _iconSpacingY);
+        int workBottomLocal = (_handles.WorkTop - _handles.MonitorTop) + _handles.WorkHeight;
+        int maxRows = Math.Max(1, (workBottomLocal - _gridOriginY) / _iconSpacingY);
         int totalCols = Math.Max(1, _engine.TotalWidth / _iconSpacingX);
 
         int NormCol(int c) => _settings.BoundaryMode == BoundaryMode.WrapAround
@@ -1830,7 +2543,8 @@ public sealed class DesktopIconDriver : IDisposable
         int nr = Math.Clamp(targetRow, 0, maxRows - 1);
         if (!occupied.Contains((nc, nr))) return (nc, nr);
 
-        for (int radius = 1; radius < 32; radius++)
+        int maxRadius = totalCols + maxRows;
+        for (int radius = 1; radius <= maxRadius; radius++)
         {
             for (int dc = 0; dc <= radius; dc++)
             {
@@ -1885,7 +2599,9 @@ public sealed class DesktopIconDriver : IDisposable
     public string GetDiagnosticSnapshot()
     {
         var sb = new StringBuilder();
-        sb.AppendLine($"Engine: RouteA_NativeSpriteCanvas | Phase={_phase} | Sprites={_gpu?.CachedSpriteCount ?? 0} | Selected={_selectedKeys.Count}");
+        int selectedCount;
+        lock (_stateLock) selectedCount = _selectedKeys.Count;
+        sb.AppendLine($"Engine: RouteA_NativeSpriteCanvas | Phase={_phase} | Sprites={_gpu?.CachedSpriteCount ?? 0} | Selected={selectedCount}");
         sb.AppendLine($"Canvas: 0x{(_gpu?.OverlayHandle ?? IntPtr.Zero).ToInt64():X} vis={_gpu?.IsOverlayVisible ?? false} z={_gpu?.LastZOrderInfo ?? "-"}");
         sb.AppendLine($"NativeDefView=0x{_handles.DefView.ToInt64():X} vis={Win32.IsWindowVisible(_handles.DefView)} (Untouched Real Desktop!)");
 
@@ -1915,178 +2631,60 @@ public sealed class DesktopIconDriver : IDisposable
         int BoundsLeft,
         int BoundsTop,
         int BoundsRight,
-        int BoundsBottom);
+        int BoundsBottom,
+        DesktopShellItem? ShellItem);
 
     /// <summary>
-    /// Reads desktop icon positions & bounds using official IFolderView COM first (0 OpenProcess/VirtualAllocEx!).
-    /// Falls back briefly to read-only LVM_GETITEMPOSITION only if COM fails, releasing explorer handle immediately.
-    /// Converts DefView-relative coordinates into primary-monitor-local coordinates for multi-monitor setups (P1-1).
+    /// Pure zero-injection IFolderView COM reader. Returns null ONLY when COM is unavailable (caller keeps native desktop visible),
+    /// and returns an empty list for a genuinely empty desktop (never falls back to OpenProcess/VirtualAllocEx).
+    /// Each item carries its exact PIDL-bound DesktopShellItem so positions, menus and open/delete verbs cannot mismatch.
     /// </summary>
-    private List<RawDesktopIcon> ReadDesktopIconsZeroInjectionOrFallback(bool includeBounds)
+    private List<RawDesktopIcon>? ReadDesktopIconsViaCom(bool includeBounds)
     {
         int offsetToLocalX = _handles.DefViewLeft - _handles.MonitorLeft;
         int offsetToLocalY = _handles.DefViewTop - _handles.MonitorTop;
 
         var comIcons = DesktopShellService.ReadDesktopIconsViaFolderView();
-        if (comIcons != null && comIcons.Count > 0)
+        if (comIcons == null) return null;
+
+        var result = new List<RawDesktopIcon>(comIcons.Count);
+        int estW = Math.Max(64, _iconSpacingX);
+        int estH = Math.Max(80, _iconSpacingY - 18);
+
+        for (int i = 0; i < comIcons.Count; i++)
         {
-            var result = new List<RawDesktopIcon>(comIcons.Count);
-            var nameCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var item = comIcons[i];
+            int lx = item.X + offsetToLocalX;
+            int ly = item.Y + offsetToLocalY;
 
-            // Compute estimated cell size (exact bounds come from sprite/fallback or spacing)
-            int estW = Math.Max(64, _iconSpacingX);
-            int estH = Math.Max(80, _iconSpacingY - 18);
-
-            for (int i = 0; i < comIcons.Count; i++)
+            if (_handles.DefViewWidth > _handles.ScreenWidth + 8 &&
+                (lx + estW < -40 || lx > _handles.ScreenWidth + 40))
             {
-                var item = comIcons[i];
-                int lx = item.X + offsetToLocalX;
-                int ly = item.Y + offsetToLocalY;
-
-                // Keep only icons sitting on the primary monitor in multi-monitor setups
-                if (_handles.DefViewWidth > _handles.ScreenWidth + 8 &&
-                    (lx + estW < -40 || lx > _handles.ScreenWidth + 40))
-                {
-                    continue;
-                }
-
-                string name = string.IsNullOrEmpty(item.ShellItem.DisplayName) ? $"__icon_{i}" : item.ShellItem.DisplayName;
-                string key = name;
-                if (nameCounts.TryGetValue(name, out int occ))
-                {
-                    occ++;
-                    nameCounts[name] = occ;
-                    key = $"{name}#{occ}";
-                }
-                else
-                {
-                    nameCounts[name] = 1;
-                }
-
-                result.Add(new RawDesktopIcon(
-                    i,
-                    key,
-                    name,
-                    lx,
-                    ly,
-                    includeBounds,
-                    lx - Math.Max(0, (estW - 64) / 8),
-                    ly,
-                    lx + estW - Math.Max(0, (estW - 64) / 8),
-                    ly + estH));
+                continue;
             }
-            return result;
+            if (_handles.DefViewHeight > _handles.ScreenHeight + 8 &&
+                (ly + estH < -40 || ly > _handles.ScreenHeight + 40))
+            {
+                continue;
+            }
+
+            string name = string.IsNullOrEmpty(item.ShellItem.DisplayName) ? $"__icon_{i}" : item.ShellItem.DisplayName;
+            string key = item.ShellItem.Key;
+
+            result.Add(new RawDesktopIcon(
+                i,
+                key,
+                name,
+                lx,
+                ly,
+                includeBounds,
+                lx - Math.Max(0, (estW - 64) / 8),
+                ly,
+                lx + estW - Math.Max(0, (estW - 64) / 8),
+                ly + estH,
+                item.ShellItem));
         }
-
-        // Brief read-only fallback when IFolderView COM is unavailable (closes handle IMMEDIATELY!)
-        try
-        {
-            AttachToExplorer(_handles);
-            var raw = ReadAllDesktopIconsLocked(includeBounds);
-            for (int i = 0; i < raw.Count; i++)
-            {
-                var r = raw[i];
-                raw[i] = r with
-                {
-                    X = r.X + offsetToLocalX,
-                    Y = r.Y + offsetToLocalY,
-                    BoundsLeft = r.BoundsLeft + offsetToLocalX,
-                    BoundsTop = r.BoundsTop + offsetToLocalY,
-                    BoundsRight = r.BoundsRight + offsetToLocalX,
-                    BoundsBottom = r.BoundsBottom + offsetToLocalY
-                };
-            }
-            return raw;
-        }
-        finally
-        {
-            ReleaseExplorerResources();
-        }
-    }
-
-    private unsafe List<RawDesktopIcon> ReadAllDesktopIconsLocked(bool includeBounds)
-    {
-        IntPtr lv = _handles.ListView;
-        int count = (int)Win32.SendMessage(lv, Win32.LVM_GETITEMCOUNT, IntPtr.Zero, IntPtr.Zero).ToInt64();
-        var result = new List<RawDesktopIcon>(Math.Max(0, count));
-        if (count <= 0) return result;
-
-        var nameCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        var textBytes = new byte[TextBufferChars * 2];
-
-        for (int i = 0; i < count; i++)
-        {
-            Win32.SendMessage(lv, Win32.LVM_GETITEMPOSITION, (IntPtr)i, _remoteMem);
-            Win32.POINT pt = default;
-            Win32.ReadProcessMemory(_explorerProcess, _remoteMem, &pt, (UIntPtr)sizeof(Win32.POINT), out _);
-
-            bool hasBounds = false;
-            int bl = 0, bt = 0, br = 0, bb = 0;
-            if (includeBounds)
-            {
-                var req = new Win32.RECT { Left = 0 };
-                Win32.WriteProcessMemory(_explorerProcess, _remoteMem, &req, (UIntPtr)sizeof(Win32.RECT), out _);
-                if (Win32.SendMessage(lv, Win32.LVM_GETITEMRECT, (IntPtr)i, _remoteMem) != IntPtr.Zero)
-                {
-                    Win32.RECT rc = default;
-                    Win32.ReadProcessMemory(_explorerProcess, _remoteMem, &rc, (UIntPtr)sizeof(Win32.RECT), out _);
-                    if (rc.Right > rc.Left && rc.Bottom > rc.Top)
-                    {
-                        hasBounds = true;
-                        bl = rc.Left;
-                        bt = rc.Top;
-                        br = rc.Right;
-                        bb = rc.Bottom;
-                    }
-                }
-            }
-
-            string name = ReadItemTextLocked(lv, i, textBytes);
-            if (string.IsNullOrEmpty(name)) name = $"__icon_{i}";
-
-            string key;
-            if (nameCounts.TryGetValue(name, out int occ))
-            {
-                occ++;
-                nameCounts[name] = occ;
-                key = $"{name}#{occ}";
-            }
-            else
-            {
-                nameCounts[name] = 1;
-                key = name;
-            }
-
-            result.Add(new RawDesktopIcon(i, key, name, pt.X, pt.Y, hasBounds, bl, bt, br, bb));
-        }
-
         return result;
-    }
-
-    private unsafe string ReadItemTextLocked(IntPtr lv, int index, byte[] textBytes)
-    {
-        var lvi = new Win32.LVITEMW64
-        {
-            iSubItem = 0,
-            pszText = _remoteTextPtr,
-            cchTextMax = TextBufferChars
-        };
-
-        Win32.WriteProcessMemory(_explorerProcess, _remoteLvItemPtr, &lvi, (UIntPtr)sizeof(Win32.LVITEMW64), out _);
-
-        int len = (int)Win32.SendMessage(lv, Win32.LVM_GETITEMTEXTW, (IntPtr)index, _remoteLvItemPtr).ToInt64();
-        if (len <= 0) return string.Empty;
-
-        len = Math.Min(len, TextBufferChars - 1);
-        fixed (byte* pBuf = textBytes)
-        {
-            if (!Win32.ReadProcessMemory(_explorerProcess, _remoteTextPtr, pBuf, (UIntPtr)(len * 2), out _))
-            {
-                return string.Empty;
-            }
-        }
-
-        return Encoding.Unicode.GetString(textBytes, 0, len * 2).TrimEnd('\0');
     }
 
     private void SaveVirtualLayoutSnapshot()
@@ -2113,48 +2711,62 @@ public sealed class DesktopIconDriver : IDisposable
 
     private int ClampToVisibleX(int x)
     {
-        int maxX = Math.Max(0, _handles.WorkWidth - Math.Max(48, _iconSpacingX / 2));
-        return Math.Clamp(x, 0, maxX);
+        int minX = Math.Max(0, _handles.WorkLeft - _handles.MonitorLeft);
+        int maxX = Math.Max(minX, minX + _handles.WorkWidth - Math.Max(48, _iconSpacingX / 2));
+        return Math.Clamp(x, minX, maxX);
     }
 
     private int ClampToVisibleY(int y)
     {
-        int maxY = Math.Max(0, _handles.WorkHeight - Math.Max(48, _iconSpacingY / 2));
-        return Math.Clamp(y, 0, maxY);
-    }
-
-    private void ReleaseExplorerResources()
-    {
-        if (_explorerProcess != IntPtr.Zero)
-        {
-            if (_remoteMem != IntPtr.Zero)
-            {
-                Win32.VirtualFreeEx(_explorerProcess, _remoteMem, UIntPtr.Zero, Win32.MEM_RELEASE);
-                _remoteMem = IntPtr.Zero;
-            }
-            Win32.CloseHandle(_explorerProcess);
-            _explorerProcess = IntPtr.Zero;
-        }
+        int minY = Math.Max(0, _handles.WorkTop - _handles.MonitorTop);
+        int maxY = Math.Max(minY, minY + _handles.WorkHeight - Math.Max(48, _iconSpacingY / 2));
+        return Math.Clamp(y, minY, maxY);
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
+        if (Interlocked.Exchange(ref _disposeSignaled, 1) != 0) return;
         _disposed = true;
+        if (_gpu != null)
+        {
+            _gpu.CanvasMouseDown -= OnCanvasMouseDown;
+            _gpu.CanvasMouseMove -= OnCanvasMouseMove;
+            _gpu.CanvasMouseUp -= OnCanvasMouseUp;
+            _gpu.CanvasMouseDoubleClick -= OnCanvasDoubleClick;
+            _gpu.CanvasMouseWheel -= OnCanvasMouseWheel;
+            _gpu.CanvasKeyDown -= OnCanvasKeyDown;
+            _gpu.CanvasCharInput -= OnCanvasCharInput;
+            _gpu.CanvasCaptureLost -= OnCanvasCaptureLost;
+            _gpu.CanvasFilesDropped -= OnCanvasFilesDropped;
+            _gpu.DeviceRecovered -= OnGpuDeviceRecovered;
+        }
         StopDesktopWatchers();
         _fsSyncDebounceTimer.Dispose();
         try { _fsSyncWake.Set(); } catch { }
-        try { _fsSyncThread.Join(300); } catch { }
-        _fsSyncWake.Dispose();
-        _edgeScrollTimer.Stop();
-        _edgeScrollTimer.Dispose();
-        CloseRenameBox();
+        bool syncExited = false;
+        try { syncExited = _fsSyncThread.Join(1500); } catch { }
+        if (syncExited) { try { _fsSyncWake.Dispose(); } catch { } }
+
+        // Ensure native desktop is always left visible on dispose.
         lock (_nativeOpLock)
         {
-            _gpu?.HideOverlay();
-            ReleaseExplorerResources();
+            try
+            {
+                _gpu?.HideOverlay();
+                if (Win32.IsWindow(_handles.DefView))
+                {
+                    Win32.ShowWindow(_handles.ListView, Win32.SW_SHOWNA);
+                    Win32.ShowWindow(_handles.DefView, Win32.SW_SHOWNA);
+                }
+            }
+            catch { }
         }
+        _edgeScrollTimer.Stop();
+        _edgeScrollTimer.Dispose();
+        try { CloseRenameBox(); } catch { }
     }
+
+    private int _disposeSignaled;
 
     #endregion
 }

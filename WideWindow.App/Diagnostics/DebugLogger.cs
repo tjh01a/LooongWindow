@@ -30,8 +30,18 @@ public sealed class DebugTelemetry
     public int LastWinSkippedUnchanged { get; set; }
     public string LastWinSlowestName { get; set; } = "-";
     public double LastWinSlowestMs { get; set; }
-    public long StutterCount { get; set; }
-    public bool AutoLogStutters { get; set; } = true;
+    private long _stutterCount;
+    private volatile bool _autoLogStutters = true;
+    public long StutterCount
+    {
+        get => Interlocked.Read(ref _stutterCount);
+        set => Interlocked.Exchange(ref _stutterCount, value);
+    }
+    public bool AutoLogStutters
+    {
+        get => _autoLogStutters;
+        set => _autoLogStutters = value;
+    }
 
     public int LastDrawQuads { get; set; }
     public int CachedSprites { get; set; }
@@ -69,13 +79,13 @@ public sealed class DebugTelemetry
 
         // Only count real dropped frames on the DwmFlush render thread!
         // WindowMoveWorker runs asynchronously off-thread, so its SetWindowPos time doesn't drop icon frames.
-        bool isStutter = intervalMs > Math.Max(6.0, TargetVsyncMs * 2.0);
+        bool isStutter = intervalMs > Math.Max(5.0, TargetVsyncMs * 1.8);
         if (isStutter)
         {
-            StutterCount++;
+            Interlocked.Increment(ref _stutterCount);
             long now = Environment.TickCount64;
             // Throttle log emission to max 4/sec so stutter logging never floods UI BeginInvoke or WH_MOUSE_LL!
-            if (AutoLogStutters && now - Volatile.Read(ref _lastStutterLogTick) >= 250)
+            if (_autoLogStutters && now - Volatile.Read(ref _lastStutterLogTick) >= 250)
             {
                 Volatile.Write(ref _lastStutterLogTick, now);
                 DebugLogger.Log("Perf",
@@ -153,13 +163,24 @@ public sealed class DebugTelemetry
 public static class DebugLogger
 {
     private const int MaxLines = 1000;
+    private const int MaxPendingUiLines = 200;
     private const int MaxRecordingLines = 5000;
+    private const int MaxDiskQueueLines = 10000;
     private static readonly ConcurrentQueue<string> UiLines = new();
     private static readonly ConcurrentQueue<string> PendingDebugUiLines = new();
     private static readonly ConcurrentQueue<string> RecordingLines = new();
     private static readonly ConcurrentQueue<string> DiskQueue = new();
+    private static int _uiLineCount;
+    private static int _pendingUiLineCount;
+    private static int _recordingLineCount;
+    private static int _diskQueueCount;
     private static readonly AutoResetEvent DiskWake = new(false);
+    private static readonly object WriterInitLock = new();
     private static readonly string LogPath = Path.Combine(AppSettings.DataDirectory, "debug.log");
+    private static readonly string PrevLogPath = Path.Combine(AppSettings.DataDirectory, "debug.previous.log");
+    private static readonly string[] RecentRing = new string[64];
+    private static int _recentWriteIdx;
+    private static readonly object RecentLock = new();
     private static Thread? _writerThread;
     private static volatile bool _shuttingDown;
     private static volatile bool _isRecording;
@@ -168,11 +189,12 @@ public static class DebugLogger
     public static DebugTelemetry Telemetry { get; } = new();
     public static bool IsRecording => _isRecording;
     public static DateTime RecordingStartTime => _recordingStartTime;
-    public static int RecordedLineCount => RecordingLines.Count;
+    public static int RecordedLineCount => Math.Max(0, Volatile.Read(ref _recordingLineCount));
 
     public static void StartRecording()
     {
         while (RecordingLines.TryDequeue(out _)) { }
+        Interlocked.Exchange(ref _recordingLineCount, 0);
         _recordingStartTime = DateTime.Now;
         _isRecording = true;
         Log("Rec", $"=== 开始录制定向调试日志 ({_recordingStartTime:HH:mm:ss.fff}) ===");
@@ -194,6 +216,7 @@ public static class DebugLogger
             sb.AppendLine(line);
             count++;
         }
+        Interlocked.Exchange(ref _recordingLineCount, 0);
         return (sb.ToString(), _recordingStartTime, endTime, count);
     }
 
@@ -202,6 +225,11 @@ public static class DebugLogger
         try
         {
             Directory.CreateDirectory(AppSettings.DataDirectory);
+            // Preserve previous session's log (contains pre-crash diagnostics) instead of destroying evidence.
+            if (File.Exists(LogPath))
+            {
+                try { File.Copy(LogPath, PrevLogPath, overwrite: true); } catch { }
+            }
             File.WriteAllText(LogPath, $"=== LooongWindow Debug Session Started {DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} ==={Environment.NewLine}");
         }
         catch
@@ -210,83 +238,149 @@ public static class DebugLogger
         }
 
         _shuttingDown = false;
-        if (_writerThread == null)
+        lock (WriterInitLock)
         {
-            _writerThread = new Thread(DiskWriterLoop)
+            if (_writerThread == null || !_writerThread.IsAlive)
             {
-                Name = "LooongWindow.LogWriter",
-                IsBackground = true
-            };
-            _writerThread.Start();
+                _writerThread = new Thread(DiskWriterLoop)
+                {
+                    Name = "LooongWindow.LogWriter",
+                    IsBackground = true
+                };
+                _writerThread.Start();
+            }
         }
     }
 
     public static void Log(string category, string message)
     {
         string line = $"[{DateTime.Now:HH:mm:ss.fff}] [{category}] {message}";
+        lock (RecentLock)
+        {
+            RecentRing[_recentWriteIdx] = line;
+            _recentWriteIdx = (_recentWriteIdx + 1) % RecentRing.Length;
+        }
+
         UiLines.Enqueue(line);
-        while (UiLines.Count > MaxLines && UiLines.TryDequeue(out _)) { }
+        if (Interlocked.Increment(ref _uiLineCount) > MaxLines && UiLines.TryDequeue(out _))
+            Interlocked.Decrement(ref _uiLineCount);
 
         PendingDebugUiLines.Enqueue(line);
-        while (PendingDebugUiLines.Count > 200 && PendingDebugUiLines.TryDequeue(out _)) { }
+        if (Interlocked.Increment(ref _pendingUiLineCount) > MaxPendingUiLines && PendingDebugUiLines.TryDequeue(out _))
+            Interlocked.Decrement(ref _pendingUiLineCount);
 
         if (_isRecording)
         {
             RecordingLines.Enqueue(line);
-            while (RecordingLines.Count > MaxRecordingLines && RecordingLines.TryDequeue(out _)) { }
+            if (Interlocked.Increment(ref _recordingLineCount) > MaxRecordingLines && RecordingLines.TryDequeue(out _))
+                Interlocked.Decrement(ref _recordingLineCount);
         }
 
+        // Bounded disk queue prevents unbounded OOM if disk is full or log file is locked.
         DiskQueue.Enqueue(line);
-        DiskWake.Set();
+        int qCount = Interlocked.Increment(ref _diskQueueCount);
+        if (qCount > MaxDiskQueueLines && DiskQueue.TryDequeue(out _))
+        {
+            Interlocked.Decrement(ref _diskQueueCount);
+        }
+        if (qCount == 1 || (qCount & 15) == 0)
+        {
+            try { DiskWake.Set(); } catch (ObjectDisposedException) { }
+        }
     }
 
     public static string DrainPendingDebugUiLines()
     {
         if (PendingDebugUiLines.IsEmpty) return string.Empty;
         var sb = new StringBuilder();
+        int drained = 0;
         while (PendingDebugUiLines.TryDequeue(out var line))
         {
             sb.AppendLine(line);
+            drained++;
         }
+        if (drained > 0) Interlocked.Add(ref _pendingUiLineCount, -drained);
         return sb.ToString();
+    }
+
+    public static string[] GetRecentLines(int count)
+    {
+        count = Math.Clamp(count, 1, RecentRing.Length);
+        lock (RecentLock)
+        {
+            var result = new List<string>(count);
+            for (int i = RecentRing.Length - 1; i >= 0 && result.Count < count; i--)
+            {
+                int idx = (_recentWriteIdx + i) % RecentRing.Length;
+                string? l = RecentRing[idx];
+                if (l != null) result.Add(l);
+            }
+            result.Reverse();
+            return result.ToArray();
+        }
     }
 
     private static void DiskWriterLoop()
     {
-        var batch = new StringBuilder(4096);
-        while (true)
+        var batch = new StringBuilder(8192);
+        StreamWriter? writer = null;
+        try
         {
-            if (DiskQueue.IsEmpty)
+            while (true)
             {
-                if (_shuttingDown) break;
-                DiskWake.WaitOne(250);
-            }
+                if (DiskQueue.IsEmpty)
+                {
+                    if (_shuttingDown) break;
+                    DiskWake.WaitOne(250);
+                }
 
-            batch.Clear();
-            while (DiskQueue.TryDequeue(out var line))
-            {
-                batch.AppendLine(line);
-            }
+                batch.Clear();
+                int drained = 0;
+                while (DiskQueue.TryDequeue(out var line))
+                {
+                    batch.AppendLine(line);
+                    drained++;
+                    if (drained >= 512) break;
+                }
+                if (drained > 0) Interlocked.Add(ref _diskQueueCount, -drained);
+                if (batch.Length == 0) continue;
 
-            if (batch.Length > 0)
-            {
                 try
                 {
-                    File.AppendAllText(LogPath, batch.ToString());
+                    if (writer == null)
+                    {
+                        Directory.CreateDirectory(AppSettings.DataDirectory);
+                        var fs = new FileStream(LogPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+                        writer = new StreamWriter(fs, Encoding.UTF8) { AutoFlush = false };
+                    }
+                    writer.Write(batch.ToString());
+                    writer.Flush();
                 }
                 catch
                 {
-                    // Ignore transient IO lock
+                    // Recover from transient AV/disk lock without killing the writer thread or leaking memory.
+                    try { writer?.Dispose(); } catch { }
+                    writer = null;
+                    if (_shuttingDown) break;
+                    Thread.Sleep(500);
                 }
             }
+        }
+        finally
+        {
+            try { writer?.Dispose(); } catch { }
+            lock (WriterInitLock) _writerThread = null;
         }
     }
 
     public static void FlushAndStop()
     {
+        Thread? t;
+        lock (WriterInitLock) t = _writerThread;
+        if (_shuttingDown) { t?.Join(2000); return; }
         _shuttingDown = true;
-        DiskWake.Set();
-        _writerThread?.Join(400);
+        try { DiskWake.Set(); } catch { }
+        t?.Join(2500);
     }
 
     public static string GetAllLines()
@@ -303,6 +397,13 @@ public static class DebugLogger
     {
         while (UiLines.TryDequeue(out _)) { }
         while (PendingDebugUiLines.TryDequeue(out _)) { }
+        Interlocked.Exchange(ref _uiLineCount, 0);
+        Interlocked.Exchange(ref _pendingUiLineCount, 0);
+        lock (RecentLock)
+        {
+            Array.Clear(RecentRing);
+            _recentWriteIdx = 0;
+        }
     }
 
     public static string LogFilePath => LogPath;

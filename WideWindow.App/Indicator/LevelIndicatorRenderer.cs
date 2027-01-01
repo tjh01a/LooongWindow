@@ -20,7 +20,10 @@ public readonly record struct IndicatorVisualStyle(
     float GrainAmount,
     bool ShowHairline,
     bool ShowCenterNotch,
-    bool EnableHoverReveal);
+    bool EnableHoverReveal,
+    int Orientation = 0,   // 0 = horizontal bottom bar, 1 = vertical left edge, 2 = vertical right edge
+    float VeilBoost = 1f,      // scales the full-length glass veil + hairline (1 = bottom bar default)
+    bool UniformAlongTrack = false); // true = even light along the whole track (no spotlight bead)
 
 /// <summary>
 /// Full-width Apple/Fluent-inspired "under-glass flashlight" horizon light renderer
@@ -55,6 +58,7 @@ public sealed class LevelIndicatorRenderer : IDisposable
 
         public Vector3 CenterColor;
         public float Flags;           // bit0=hairline, bit1=centerNotch, bit2=hoverReveal
+        public Vector4 OrientPad;     // x = orientation (0 bottom, 1 left edge, 2 right edge), y = veil boost
     }
 
     private const string IndicatorHlsl = @"
@@ -80,6 +84,7 @@ cbuffer Params : register(b0) {
 
     float3 uCenterColor;
     float  uFlags;
+    float4 uOrientPad;   // x = orientation: 0 bottom bar, 1 left edge, 2 right edge; y = veil boost
 };
 
 struct PSIn {
@@ -122,10 +127,18 @@ float4 PSMain(PSIn input) : SV_TARGET {
     float seamY = uBarRect.y;
     float beamMaxH = max(16.0, uBarRect.w);
 
-    float u = (px.x - barLeft) / barW;
+    // Orientation-aware axes:
+    //   horizontal (bottom bar): track runs along +x, light shines upward (-y) from the seam
+    //   vertical   (edge strips): track runs along +y, light shines inward from the screen border seam
+    int orient = (int)round(uOrientPad.x);
+    float along = (orient == 0) ? px.x : px.y;
+    float u = (along - barLeft) / barW;
     if (u < 0.0 || u > 1.0) return float4(0.0, 0.0, 0.0, 0.0);
 
-    float up = seamY - px.y;
+    float up;
+    if (orient == 0)      up = seamY - px.y;   // bottom bar: upward
+    else if (orient == 1) up = px.x - seamY;   // left edge: rightward (inward)
+    else                  up = seamY - px.x;   // right edge: leftward (inward)
     if (up < -4.0 * uDpi) return float4(0.0, 0.0, 0.0, 0.0);
     float upClamped = max(0.0, up);
     float upNorm = saturate(upClamped / beamMaxH);
@@ -136,7 +149,7 @@ float4 PSMain(PSIn input) : SV_TARGET {
     // Subtle full-width horizon glass veil (airy, slightly more tactile on hover)
     float veilHeight = min(beamMaxH * 0.45, (18.0 + 10.0 * uHoverBoost) * uDpi);
     float veilFalloff = exp(-upClamped / max(1.0, veilHeight * 0.45)) * topZeroFade * bottomEdgeFade;
-    float veilAlpha = showHairline ? (veilFalloff * (0.042 + 0.052 * uHoverBoost)) : 0.0;
+    float veilAlpha = showHairline ? (veilFalloff * (0.042 + 0.052 * uHoverBoost) * uOrientPad.y) : 0.0;
     float3 veilCol = lerp(float3(0.86, 0.92, 1.0), uCenterColor, 0.35);
 
     // Whisper-thin frosted hairline right at the seam across the whole track width
@@ -144,8 +157,11 @@ float4 PSMain(PSIn input) : SV_TARGET {
     if (showHairline) {
         float hairlineDist = abs(up - 0.5 * uDpi);
         float hairline = exp(-(hairlineDist * hairlineDist) / (0.85 * uDpi * uDpi));
-        hairlineA = hairline * (0.14 + 0.16 * uHoverBoost);
+        hairlineA = hairline * (0.14 + 0.16 * uHoverBoost) * uOrientPad.y;
     }
+
+    // Uniform-along-track blend (0 = normal spotlight bead, 1 = even light along the whole track)
+    float uniformK = saturate(uOrientPad.z);
 
     // Customizable compact flashlight beam profile
     float halfSpan = clamp(uBeadWidthU * 0.5, 0.008, 0.16);
@@ -156,20 +172,26 @@ float4 PSMain(PSIn input) : SV_TARGET {
     float coreDist = max(0.0, du - halfSpan * 0.45);
     float coreSigma = max(0.004, halfSpan * 0.68 * soft);
     float beamCoreX = exp(-(coreDist * coreDist) / (2.0 * coreSigma * coreSigma));
+    beamCoreX = lerp(beamCoreX, 1.0, uniformK);
 
     // Compact diffused halo inside frosted glass
     float wideSigma = max(0.008, halfSpan * 1.25 * soft);
     float beamWideX = exp(-(du * du) / (2.0 * wideSigma * wideSigma));
+    beamWideX = lerp(beamWideX, 1.0, uniformK);
 
     // Crisp bright inner pearl filament right on the glass seam
     float rimDist = max(0.0, du - halfSpan * 0.58);
     float rimSigma = max(0.003, halfSpan * 0.42 * soft);
     float rimX = exp(-(rimDist * rimDist) / (2.0 * rimSigma * rimSigma));
+    rimX = lerp(rimX, 1.0, uniformK);
 
-    // Subtle conic upward light fan (grows proportionally with glow height & softness)
-    float fanSigma = coreSigma + upNorm * (0.016 * soft);
+    // Subtle conic light fan (grows proportionally with glow height & softness).
+    // Widening is tied to the glow depth / track length ratio so a shallow bottom bar and a deep vertical
+    // edge strip both open up at the same visual cone angle (for the bottom bar this equals the old 0.016).
+    float fanSigma = coreSigma + upNorm * (0.34 * (beamMaxH / barW) * soft);
     float fanDist = max(0.0, du - halfSpan * 0.35);
     float beamFanX = exp(-(fanDist * fanDist) / (2.0 * fanSigma * fanSigma));
+    beamFanX = lerp(beamFanX, 1.0, uniformK);
 
     // Upward volumetric decay scales naturally with user's configured GlowHeight!
     float boost = uIntensity * (1.0 + 0.30 * uCenterGlow + 0.16 * uHoverBoost);
@@ -195,7 +217,7 @@ float4 PSMain(PSIn input) : SV_TARGET {
     // Center origin indicator notch
     float notchA = 0.0;
     if (showNotch) {
-        float centerPxDist = abs(px.x - (barLeft + barW * 0.5));
+        float centerPxDist = abs(along - (barLeft + barW * 0.5));
         float notchX = exp(-(centerPxDist * centerPxDist) / (1.5 * uDpi * uDpi));
         float notchY = exp(-upClamped / ((6.5 + 8.0 * uCenterGlow) * uDpi)) * bottomEdgeFade * topZeroFade;
         notchA = notchX * notchY * (0.28 + 0.62 * uCenterGlow);
@@ -264,12 +286,52 @@ float4 PSMain(PSIn input) : SV_TARGET {
     private bool _deviceLost;
     private bool _disposed;
 
+    private static readonly Lazy<ReadOnlyMemory<byte>> CachedVsBytecode =
+        new(() => Compiler.Compile(IndicatorHlsl, "VSMain", "Indicator.hlsl", "vs_4_0"));
+    private static readonly Lazy<ReadOnlyMemory<byte>> CachedPsBytecode =
+        new(() => Compiler.Compile(IndicatorHlsl, "PSMain", "Indicator.hlsl", "ps_4_0"));
+
+    public static float SmoothOpacity(float t)
+    {
+        float c = Math.Clamp(t, 0f, 1f);
+        return c * c * (3f - 2f * c);
+    }
+
+    public static Vector3 ParseHexColor(string? hex, Vector3 fallback)
+    {
+        if (string.IsNullOrWhiteSpace(hex)) return fallback;
+        ReadOnlySpan<char> span = hex.AsSpan().Trim();
+        if (span.Length > 0 && span[0] == '#') span = span[1..];
+        if (span.Length == 6 &&
+            int.TryParse(span[..2], System.Globalization.NumberStyles.HexNumber, null, out int r) &&
+            int.TryParse(span.Slice(2, 2), System.Globalization.NumberStyles.HexNumber, null, out int g) &&
+            int.TryParse(span.Slice(4, 2), System.Globalization.NumberStyles.HexNumber, null, out int b))
+        {
+            return new Vector3(r / 255f, g / 255f, b / 255f);
+        }
+        return fallback;
+    }
+
+    private static bool IsDeviceLostHr(int hr) =>
+        hr == unchecked((int)0x887A0005) || // DXGI_ERROR_DEVICE_REMOVED
+        hr == unchecked((int)0x887A0006) || // DXGI_ERROR_DEVICE_HUNG
+        hr == unchecked((int)0x887A0007) || // DXGI_ERROR_DEVICE_RESET
+        hr == unchecked((int)0x887A0020);   // DXGI_ERROR_DRIVER_INTERNAL_ERROR
+
     public LevelIndicatorRenderer(IntPtr hwnd, int width, int height)
     {
         _hwnd = hwnd;
         _width = Math.Max(64, width);
         _height = Math.Max(16, height);
-        InitD3D();
+        try
+        {
+            InitD3D();
+        }
+        catch
+        {
+            DisposeD3DObjectsLocked();
+            throw;
+        }
     }
 
     private void InitD3D()
@@ -334,10 +396,8 @@ float4 PSMain(PSIn input) : SV_TARGET {
         _dcompTarget.SetRoot(_dcompVisual);
         _dcompDevice.Commit();
 
-        var vsBytecode = Compiler.Compile(IndicatorHlsl, "VSMain", "Indicator.hlsl", "vs_4_0");
-        var psBytecode = Compiler.Compile(IndicatorHlsl, "PSMain", "Indicator.hlsl", "ps_4_0");
-        _vs = _device.CreateVertexShader(vsBytecode.Span);
-        _ps = _device.CreatePixelShader(psBytecode.Span);
+        _vs = _device.CreateVertexShader(CachedVsBytecode.Value.Span);
+        _ps = _device.CreatePixelShader(CachedPsBytecode.Value.Span);
 
         _cb = _device.CreateBuffer(new BufferDescription
         {
@@ -428,17 +488,27 @@ float4 PSMain(PSIn input) : SV_TARGET {
                 TryRecoverDeviceLocked();
                 return;
             }
-            _context.ClearState();
-            _rtv.Dispose();
-            var hr = _swapChain.ResizeBuffers(2, (uint)_width, (uint)_height, Format.B8G8R8A8_UNorm, SwapChainFlags.None);
-            if (hr.Failure)
+            try
             {
+                _context.ClearState();
+                _rtv?.Dispose();
+                _rtv = null!;
+                var hr = _swapChain.ResizeBuffers(2, (uint)_width, (uint)_height, Format.B8G8R8A8_UNorm, SwapChainFlags.None);
+                if (hr.Failure)
+                {
+                    _deviceLost = true;
+                    TryRecoverDeviceLocked();
+                    return;
+                }
+                RecreateRtv();
+                _dcompDevice.Commit();
+            }
+            catch (Exception ex)
+            {
+                DebugLogger.Log("Indicator", $"Resize error: {ex.Message}");
                 _deviceLost = true;
                 TryRecoverDeviceLocked();
-                return;
             }
-            RecreateRtv();
-            _dcompDevice.Commit();
         }
     }
 
@@ -489,7 +559,8 @@ float4 PSMain(PSIn input) : SV_TARGET {
                         BeamColor = style.BeamColor,
                         GrainAmount = style.GrainAmount,
                         CenterColor = style.CenterColor,
-                        Flags = flags
+                        Flags = flags,
+                        OrientPad = new Vector4(style.Orientation, style.VeilBoost, style.UniformAlongTrack ? 1f : 0f, 0f)
                     };
 
                     _context.UpdateSubresource(in constants, _cb);
@@ -507,7 +578,7 @@ float4 PSMain(PSIn input) : SV_TARGET {
                 var hr = _swapChain.Present(0, PresentFlags.None);
                 if (hr.Failure)
                 {
-                    if (hr.Code == unchecked((int)0x887A0005) || hr.Code == unchecked((int)0x887A0007))
+                    if (IsDeviceLostHr(hr.Code))
                     {
                         _deviceLost = true;
                         DebugLogger.Log("Indicator", $"GPU device lost/reset (0x{hr.Code:X}), attempting recovery.");

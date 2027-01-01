@@ -8,10 +8,18 @@ namespace WideWindow.Tray;
 
 public static class IconFactory
 {
+    private static readonly object LogoLock = new();
     private static readonly Lazy<Bitmap?> DarkLogo = new(() => LoadEmbeddedBitmap("WideWindow.Assets.logo_dark_strokes.png"));
     private static readonly Lazy<Bitmap?> LightLogo = new(() => LoadEmbeddedBitmap("WideWindow.Assets.logo_light_strokes.png"));
 
-    public static Bitmap? LoadBrandBitmap(bool lightStrokes) => lightStrokes ? LightLogo.Value : DarkLogo.Value;
+    public static Bitmap? LoadBrandBitmap(bool lightStrokes)
+    {
+        lock (LogoLock)
+        {
+            var src = lightStrokes ? LightLogo.Value : DarkLogo.Value;
+            return src != null ? (Bitmap)src.Clone() : null;
+        }
+    }
 
     public static Stream? OpenBrandPngStream(bool lightStrokes)
     {
@@ -73,7 +81,8 @@ public static class IconFactory
     /// </summary>
     public static Icon CreateTrayIcon(WorkMode mode, bool isActive, bool lightTaskbar)
     {
-        const int size = 32;
+        int size = Math.Clamp(SystemInformation.SmallIconSize.Width, 16, 64);
+        float s = size / 32f;
         using var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
         using var g = Graphics.FromImage(bmp);
         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
@@ -81,14 +90,17 @@ public static class IconFactory
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         g.Clear(Color.Transparent);
 
-        var logo = lightTaskbar ? DarkLogo.Value : LightLogo.Value;
-        if (logo != null)
+        lock (LogoLock)
         {
-            float opacity = isActive ? 1.0f : 0.45f;
-            var cm = new ColorMatrix { Matrix33 = opacity };
-            using var attrs = new ImageAttributes();
-            attrs.SetColorMatrix(cm, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
-            g.DrawImage(logo, new Rectangle(0, 0, size, size), 0, 0, logo.Width, logo.Height, GraphicsUnit.Pixel, attrs);
+            var logo = lightTaskbar ? DarkLogo.Value : LightLogo.Value;
+            if (logo != null)
+            {
+                float opacity = isActive ? 1.0f : 0.45f;
+                var cm = new ColorMatrix { Matrix33 = opacity };
+                using var attrs = new ImageAttributes();
+                attrs.SetColorMatrix(cm, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
+                g.DrawImage(logo, new Rectangle(0, 0, size, size), 0, 0, logo.Width, logo.Height, GraphicsUnit.Pixel, attrs);
+            }
         }
 
         // Subtle corner state dot so Mode A / Mode B / Sleep are distinguishable at a glance
@@ -96,19 +108,20 @@ public static class IconFactory
         {
             Color accent = lightTaskbar ? Color.FromArgb(255, 0, 120, 212) : Color.FromArgb(255, 86, 218, 255);
             using var dotBrush = new SolidBrush(accent);
-            g.FillEllipse(dotBrush, 23f, 2f, 7f, 7f);
+            g.FillEllipse(dotBrush, 23f * s, 2f * s, 7f * s, 7f * s);
         }
         else if (isActive)
         {
             Color ringColor = lightTaskbar ? Color.FromArgb(220, 24, 24, 28) : Color.FromArgb(220, 245, 248, 255);
-            using var ringPen = new Pen(ringColor, 1.8f);
-            g.DrawEllipse(ringPen, 23.5f, 2.5f, 6f, 6f);
+            using var ringPen = new Pen(ringColor, Math.Max(1.2f, 1.8f * s));
+            g.DrawEllipse(ringPen, 23.5f * s, 2.5f * s, 6f * s, 6f * s);
         }
 
         IntPtr hIcon = bmp.GetHicon();
         try
         {
-            return (Icon)Icon.FromHandle(hIcon).Clone();
+            using var tempIcon = Icon.FromHandle(hIcon);
+            return (Icon)tempIcon.Clone();
         }
         finally
         {

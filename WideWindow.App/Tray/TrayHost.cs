@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using WideWindow.Core;
 using WideWindow.Desktop;
 using WideWindow.Diagnostics;
@@ -22,32 +23,38 @@ public sealed class TrayHost : ApplicationContext
     private sealed class SystemMessageWindow : NativeWindow, IDisposable
     {
         private readonly Action _onShutdown;
+        private readonly Action _onSessionEndQuery;
         private readonly Action<string> _onSafeModeReset;
         private readonly Action<string> _onSystemChanged;
         private readonly Action _onThemeChanged;
         private readonly Action _onHotkeyPressed;
         private readonly Action _onSessionLock;
-        private readonly Action _onSessionUnlockOrResume;
+        private readonly Action _onSessionUnlock;
+        private readonly Action _onPowerResume;
         private readonly uint _taskbarCreatedMsg;
         private bool _wtsRegistered;
         private bool _hotkeyRegistered;
 
         public SystemMessageWindow(
             Action onShutdown,
+            Action onSessionEndQuery,
             Action<string> onSafeModeReset,
             Action<string> onSystemChanged,
             Action onThemeChanged,
             Action onHotkeyPressed,
             Action onSessionLock,
-            Action onSessionUnlockOrResume)
+            Action onSessionUnlock,
+            Action onPowerResume)
         {
             _onShutdown = onShutdown;
+            _onSessionEndQuery = onSessionEndQuery;
             _onSafeModeReset = onSafeModeReset;
             _onSystemChanged = onSystemChanged;
             _onThemeChanged = onThemeChanged;
             _onHotkeyPressed = onHotkeyPressed;
             _onSessionLock = onSessionLock;
-            _onSessionUnlockOrResume = onSessionUnlockOrResume;
+            _onSessionUnlock = onSessionUnlock;
+            _onPowerResume = onPowerResume;
             _taskbarCreatedMsg = Win32.RegisterWindowMessage("TaskbarCreated");
             CreateHandle(new CreateParams { Caption = "LooongWindow.MsgWindow" });
             if (Handle != IntPtr.Zero)
@@ -76,9 +83,25 @@ public sealed class TrayHost : ApplicationContext
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == (int)Win32.WM_QUERYENDSESSION || m.Msg == (int)Win32.WM_ENDSESSION)
+            if (m.Msg == (int)Win32.WM_QUERYENDSESSION)
             {
-                _onShutdown();
+                // Never destroy engine/hooks/tray here: Windows may cancel shutdown later.
+                // Only save state/snapshot and allow shutdown.
+                try { _onSessionEndQuery(); } catch { }
+                m.Result = (IntPtr)1;
+                return;
+            }
+            else if (m.Msg == (int)Win32.WM_ENDSESSION)
+            {
+                // wParam != 0 means session is actually ending; wParam == 0 means shutdown was canceled.
+                if (m.WParam.ToInt64() != 0)
+                {
+                    try { _onShutdown(); } catch { }
+                    m.Result = IntPtr.Zero;
+                    return;
+                }
+                if (Handle != IntPtr.Zero) base.WndProc(ref m);
+                return;
             }
             else if (m.Msg == (int)Win32.WM_HOTKEY && m.WParam.ToInt32() == ModeSwitchHotkeyId)
             {
@@ -102,7 +125,7 @@ public sealed class TrayHost : ApplicationContext
                 }
                 else if (wtsEvent == Win32.WTS_SESSION_UNLOCK)
                 {
-                    _onSessionUnlockOrResume();
+                    _onSessionUnlock();
                 }
             }
             else if (m.Msg == (int)Win32.WM_POWERBROADCAST)
@@ -110,7 +133,7 @@ public sealed class TrayHost : ApplicationContext
                 int pbt = m.WParam.ToInt32();
                 if (pbt == Win32.PBT_APMRESUMEAUTOMATIC || pbt == Win32.PBT_APMRESUMESUSPEND)
                 {
-                    _onSessionUnlockOrResume();
+                    _onPowerResume();
                 }
             }
             else if (m.Msg == (int)Win32.WM_SETTINGCHANGE)
@@ -121,8 +144,14 @@ public sealed class TrayHost : ApplicationContext
                 }
                 else
                 {
-                    _onThemeChanged();
-                    _onSystemChanged("SettingChange");
+                    // Filter unrelated setting broadcasts (audio, input, network, etc.) so they don't rebuild WPF pages or recapture icons.
+                    string? settingName = m.LParam != IntPtr.Zero ? Marshal.PtrToStringUni(m.LParam) : null;
+                    bool isThemeRelated = string.IsNullOrEmpty(settingName) ||
+                        settingName.Contains("ImmersiveColorSet", StringComparison.OrdinalIgnoreCase) ||
+                        settingName.Contains("LightTheme", StringComparison.OrdinalIgnoreCase) ||
+                        settingName.Contains("ThemeMode", StringComparison.OrdinalIgnoreCase) ||
+                        settingName.Contains("AccentColor", StringComparison.OrdinalIgnoreCase);
+                    if (isThemeRelated) _onThemeChanged();
                 }
             }
             else if (m.Msg == (int)Win32.WM_SYSCOLORCHANGE || m.Msg == (int)Win32.WM_THEMECHANGED)
@@ -157,16 +186,33 @@ public sealed class TrayHost : ApplicationContext
     private readonly DesktopIconDriver _driver;
     private readonly WindowManagerDriver _windowDriver;
     private readonly LevelIndicatorWindow? _indicator;
+    private readonly EdgeGlowWindow? _edgeGlow;
     private readonly MouseHookService _mouseHook;
     private readonly SleepDetector _sleepDetector;
     private readonly SystemMessageWindow _msgWindow;
+    private readonly ContextMenuStrip _contextMenu;
+    private readonly Font _boldMenuFont;
     private readonly NotifyIcon _trayIcon;
     private Icon _currentTrayIcon;
     private readonly DebugVisualHud _visualHud;
     private readonly DebugWindow _debugWindow;
     private readonly SettingsWindow _settingsWindow;
+    private readonly Action _onLanguageChangedHandler;
+    private readonly Action<bool, string> _onSleepStateChangedHandler;
 
     private readonly ToolStripMenuItem _statusItem;
+    private readonly List<(ToolStripItem Item, string Zh)> _trayMenuZh = new();
+
+    private void CollectTrayMenuZh(ToolStripItemCollection items)
+    {
+        foreach (ToolStripItem item in items)
+        {
+            if (!ReferenceEquals(item, _statusItem) && item is not ToolStripSeparator && !string.IsNullOrEmpty(item.Text))
+                _trayMenuZh.Add((item, item.Text));
+            if (item is ToolStripDropDownItem dd && dd.DropDownItems.Count > 0)
+                CollectTrayMenuZh(dd.DropDownItems);
+        }
+    }
     private readonly ToolStripMenuItem _enabledItem;
     private readonly ToolStripMenuItem _modeAItem;
     private readonly ToolStripMenuItem _modeBItem;
@@ -174,8 +220,18 @@ public sealed class TrayHost : ApplicationContext
     private readonly ToolStripMenuItem _widthMenuItem;
     private readonly ToolStripMenuItem _devHudItem;
 
-    private bool _exiting;
-    private bool _pausedForLock;
+    private volatile bool _exiting;
+    private volatile bool _pausedForLock;
+    private bool _prevVerboseWheelLog;
+    private int _unlockDebounceGen;
+    private int _displayResetDebounceGen;
+    private int _themeDebounceGen;
+
+    private void HandleSessionEndQuery()
+    {
+        // Read-only persistence preparation only; nothing destroyed or hidden.
+        _settings.SaveImmediate();
+    }
 
     public TrayHost(
         AppSettings settings,
@@ -186,42 +242,48 @@ public sealed class TrayHost : ApplicationContext
         MouseHookService mouseHook,
         SleepDetector sleepDetector,
         bool recoveredFromCrash,
-        bool silentStart = false)
+        bool silentStart = false,
+        EdgeGlowWindow? edgeGlow = null)
     {
         _settings = settings;
         _engine = engine;
         _driver = driver;
         _windowDriver = windowDriver;
         _indicator = indicator;
+        _edgeGlow = edgeGlow ?? EdgeGlowWindow.Instance;
         _mouseHook = mouseHook;
         _sleepDetector = sleepDetector;
 
         _msgWindow = new SystemMessageWindow(
             onShutdown: () => PerformSafeShutdown(exitApp: false, restoreFromPermanentBackup: false),
-            onSafeModeReset: HandleSafeModeReset,
+            onSessionEndQuery: HandleSessionEndQuery,
+            onSafeModeReset: ScheduleSafeModeReset,
             onSystemChanged: reason => _driver.MarkNativeContentDirty(reason),
             onThemeChanged: HandleThemeChanged,
             onHotkeyPressed: ToggleWorkModeByHotkey,
             onSessionLock: HandleSessionLock,
-            onSessionUnlockOrResume: HandleSessionUnlockOrResume);
+            onSessionUnlock: HandleSessionUnlock,
+            onPowerResume: HandlePowerResume);
 
         _currentTrayIcon = IconFactory.CreateTrayIcon(
             _settings.WorkMode,
             _settings.Enabled && !_sleepDetector.IsSleeping,
             IconFactory.IsTaskbarLightTheme());
 
-        var menu = new ContextMenuStrip();
+        _contextMenu = new ContextMenuStrip();
+        _boldMenuFont = new Font(_contextMenu.Font, FontStyle.Bold);
+        var menu = _contextMenu;
 
-        var titleItem = new ToolStripMenuItem("LooongWindow 长长长窗口 v1.0")
+        var titleItem = new ToolStripMenuItem("LooongWindow")
         {
             Enabled = false,
-            Font = new Font(menu.Font, FontStyle.Bold)
+            Font = _boldMenuFont
         };
         _statusItem = new ToolStripMenuItem("状态初始化中...") { Enabled = false };
 
         var settingsItem = new ToolStripMenuItem("打开设置...", null, (_, _) => ShowSettingsWindow())
         {
-            Font = new Font(menu.Font, FontStyle.Bold)
+            Font = _boldMenuFont
         };
 
         _enabledItem = new ToolStripMenuItem("启用超宽桌面横滚", null, (_, _) => SetEnabled(!_settings.Enabled))
@@ -264,7 +326,7 @@ public sealed class TrayHost : ApplicationContext
 
         var restoreAndExitItem = new ToolStripMenuItem("恢复原始桌面并退出", null, (_, _) => PerformSafeShutdown(exitApp: true, restoreFromPermanentBackup: true))
         {
-            Font = new Font(menu.Font, FontStyle.Bold)
+            Font = _boldMenuFont
         };
         var exitKeepLayoutItem = new ToolStripMenuItem("退出（保留虚拟布局，窗口安全归位）", null, (_, _) => PerformSafeShutdown(exitApp: true, restoreFromPermanentBackup: false));
 
@@ -289,6 +351,14 @@ public sealed class TrayHost : ApplicationContext
         menu.Items.Add(restoreAndExitItem);
         menu.Items.Add(exitKeepLayoutItem);
 
+        CollectTrayMenuZh(menu.Items);
+        _onLanguageChangedHandler = () =>
+        {
+            if (_exiting) return;
+            try { _settingsWindow?.Dispatcher.BeginInvoke(new Action(() => { if (!_exiting) RefreshMenuState(); })); } catch { }
+        };
+        Loc.LanguageChanged += _onLanguageChangedHandler;
+
         menu.Opening += (_, _) => RefreshMenuState();
 
         _visualHud = new DebugVisualHud(_settings, _engine, _driver, _windowDriver, _sleepDetector);
@@ -307,15 +377,19 @@ public sealed class TrayHost : ApplicationContext
             onOpenDebugWindow: ShowDebugWindow,
             onRestoreOriginalDesktop: () =>
             {
+                _indicator?.HandleSleepStateChanged(true);
+                _edgeGlow?.HandleSleepStateChanged(true);
                 _windowDriver.DeactivateModeBAndPullBack("ManualEmergencyRestore");
                 _engine.SnapToOrigin();
                 _driver.RestoreFromPermanentBackup();
                 _settings.Enabled = false;
                 _settings.Save();
+                RefreshMenuState();
                 RefreshTrayIcon();
             },
             onResetVirtualLayout: () => _driver.ResetVirtualLayoutToNative(),
-            onOpenLogsDir: OpenDebugLogsDirectory);
+            onOpenLogsDir: OpenDebugLogsDirectory,
+            sleepDetector: _sleepDetector);
         System.Windows.Forms.Integration.ElementHost.EnableModelessKeyboardInterop(_settingsWindow);
 
         _msgWindow.UpdateGlobalHotkey(_settings.ModeSwitchHotkey);
@@ -323,19 +397,20 @@ public sealed class TrayHost : ApplicationContext
         _trayIcon = new NotifyIcon
         {
             Icon = _currentTrayIcon,
-            Text = "LooongWindow 长长长窗口",
+            Text = "LooongWindow",
             ContextMenuStrip = menu,
             Visible = true
         };
         _trayIcon.DoubleClick += (_, _) => ShowSettingsWindow();
 
-        _sleepDetector.SleepStateChanged += (_, _) =>
+        _onSleepStateChangedHandler = (_, _) =>
         {
             if (!_exiting)
             {
-                try { _settingsWindow.Dispatcher.BeginInvoke(RefreshTrayIcon); } catch { }
+                try { _settingsWindow.Dispatcher.BeginInvoke(() => { if (!_exiting) RefreshTrayIcon(); }); } catch { }
             }
         };
+        _sleepDetector.SleepStateChanged += _onSleepStateChangedHandler;
 
         if (!silentStart)
         {
@@ -366,30 +441,38 @@ public sealed class TrayHost : ApplicationContext
     {
         if (_exiting) return;
         bool next = !_visualHud.IsEnabled;
+        if (next) _prevVerboseWheelLog = _mouseHook.VerboseWheelLog;
         _visualHud.SetEnabled(next);
-        if (next) _mouseHook.VerboseWheelLog = true;
+        _mouseHook.VerboseWheelLog = next ? true : _prevVerboseWheelLog;
         _debugWindow.SyncHudCheckbox(next);
     }
 
     private void ShowStartupNotice(bool recoveredFromCrash)
     {
         var h = _driver.Handles;
-        string prefix = recoveredFromCrash ? "检测到上次异常退出，已自动恢复桌面与窗口。\n" : string.Empty;
-        string modeLabel = _settings.WorkMode == WorkMode.ModeB_Ultrawide ? "模式 B (虚拟带鱼屏)" : "模式 A (纯图标)";
+        string prefix = recoveredFromCrash ? Loc.T("检测到上次异常退出，已自动恢复桌面与窗口。\n") : string.Empty;
+        string modeLabel = Loc.T(_settings.WorkMode == WorkMode.ModeB_Ultrawide ? "模式 B (虚拟带鱼屏)" : "模式 A (纯图标)");
+        string body = Loc.IsEnglish
+            ? $"{prefix}Current: {modeLabel} | Screen {h.ScreenWidth}x{h.ScreenHeight} @ {h.RefreshRateHz}Hz\n{Loc.T("双击托盘图标打开设置。")}"
+            : $"{prefix}当前：{modeLabel} | 屏幕 {h.ScreenWidth}x{h.ScreenHeight} @ {h.RefreshRateHz}Hz\n{Loc.T("双击托盘图标打开设置。")}";
         _trayIcon.ShowBalloonTip(
             3000,
-            "LooongWindow 长长长窗口已就绪",
-            $"{prefix}当前：{modeLabel} | 屏幕 {h.ScreenWidth}x{h.ScreenHeight} @ {h.RefreshRateHz}Hz\n双击托盘图标打开设置。",
+            Loc.T("LooongWindow 已就绪"),
+            body,
             ToolTipIcon.Info);
     }
 
     private void ToggleWorkModeByHotkey()
     {
+        if (_exiting || _pausedForLock || _sleepDetector.IsSleeping) return;
         var next = _settings.WorkMode == WorkMode.ModeA_IconsOnly
             ? WorkMode.ModeB_Ultrawide
             : WorkMode.ModeA_IconsOnly;
         SwitchWorkMode(next);
-        _indicator?.TriggerPreview(1100);
+        if (_settings.Enabled && _settings.EnableBottomIndicator)
+        {
+            _indicator?.TriggerPreview(1100);
+        }
         DebugLogger.Log("Hotkey", $"Switched mode -> {next}");
     }
 
@@ -426,31 +509,45 @@ public sealed class TrayHost : ApplicationContext
 
     private void RefreshTrayIcon()
     {
+        if (_exiting) return;
+        Icon? nextIcon = null;
         try
         {
-            var nextIcon = IconFactory.CreateTrayIcon(
+            nextIcon = IconFactory.CreateTrayIcon(
                 _settings.WorkMode,
                 _settings.Enabled && !_sleepDetector.IsSleeping,
                 IconFactory.IsTaskbarLightTheme());
+            _trayIcon.Icon = nextIcon;
             var old = _currentTrayIcon;
             _currentTrayIcon = nextIcon;
-            _trayIcon.Icon = nextIcon;
+            nextIcon = null;
             old?.Dispose();
         }
-        catch { }
+        catch
+        {
+            nextIcon?.Dispose();
+        }
     }
 
     private void HandleThemeChanged()
     {
-        RefreshTrayIcon();
-        try
+        if (_exiting) return;
+        // Trailing-edge 200ms debounce so multi-broadcast Win11 theme flips settle in registry before reading.
+        int gen = Interlocked.Increment(ref _themeDebounceGen);
+        Task.Delay(200).ContinueWith(_ =>
         {
-            _settingsWindow.Dispatcher.BeginInvoke(() =>
+            if (_exiting || gen != Volatile.Read(ref _themeDebounceGen)) return;
+            try
             {
-                if (!_exiting) _settingsWindow.RefreshThemeAndPage();
-            });
-        }
-        catch { }
+                _settingsWindow.Dispatcher.BeginInvoke(() =>
+                {
+                    if (_exiting || gen != Volatile.Read(ref _themeDebounceGen)) return;
+                    RefreshTrayIcon();
+                    _settingsWindow.RefreshThemeAndPage();
+                });
+            }
+            catch { }
+        });
     }
 
     private void RefreshMenuState()
@@ -462,7 +559,9 @@ public sealed class TrayHost : ApplicationContext
         string modeTag = _settings.WorkMode == WorkMode.ModeB_Ultrawide ? $"B({_windowDriver.ManagedCount}窗)" : "A";
 
         int offsetPx = (int)Math.Round(_engine.CurrentViewportX);
-        _statusItem.Text = $"{stateText} | 模式{modeTag} | {_driver.IconCount}图标 | {_settings.ScreenMultiplier}W | 偏移 {offsetPx}px";
+        foreach (var (item, zh) in _trayMenuZh)
+            item.Text = Loc.T(zh);
+        _statusItem.Text = Loc.T($"{stateText} | 模式{modeTag} | {_driver.IconCount}图标 | {_settings.ScreenMultiplier}W | 偏移 {offsetPx}px");
         _enabledItem.Checked = _settings.Enabled;
         _modeAItem.Checked = _settings.WorkMode == WorkMode.ModeA_IconsOnly;
         _modeBItem.Checked = _settings.WorkMode == WorkMode.ModeB_Ultrawide;
@@ -486,6 +585,7 @@ public sealed class TrayHost : ApplicationContext
         if (!_settings.Enabled)
         {
             _indicator?.HandleSleepStateChanged(true);
+            _edgeGlow?.HandleSleepStateChanged(true);
             _windowDriver.DeactivateModeBAndPullBack("Paused");
             _engine.SnapToOrigin();
             _driver.PauseToNativeLayout();
@@ -498,6 +598,8 @@ public sealed class TrayHost : ApplicationContext
                 _windowDriver.ActivateModeB(_engine.CurrentViewportX);
             }
             _indicator?.UpdateGeometry();
+            _edgeGlow?.HandleSleepStateChanged(_sleepDetector.IsSleeping);
+            _edgeGlow?.RefreshGeometry();
         }
         RefreshTrayIcon();
     }
@@ -532,6 +634,7 @@ public sealed class TrayHost : ApplicationContext
     {
         if (_exiting) return;
         _pausedForLock = true;
+        Interlocked.Increment(ref _unlockDebounceGen); // Cancel any pending unlock/resume timer
         if (_windowDriver.IsModeBActive)
         {
             _windowDriver.DeactivateModeBAndPullBack("SessionLock");
@@ -540,30 +643,74 @@ public sealed class TrayHost : ApplicationContext
         _engine.SnapToOrigin();
         _driver.PauseToNativeLayout();
         _indicator?.HandleSleepStateChanged(true);
+        _edgeGlow?.HandleSleepStateChanged(true);
         DebugLogger.Log("Session", "Locked -> safely restored native desktop without recapturing.");
     }
 
-    private void HandleSessionUnlockOrResume()
+    private void HandleSessionUnlock()
     {
         if (_exiting) return;
-        bool wasLocked = _pausedForLock;
         _pausedForLock = false;
-        // Wait 400ms after unlock/resume so DWM and GPU driver finish reinitializing before recapture
-        Task.Delay(400).ContinueWith(_ =>
+        ScheduleResumeAfterDelay("SessionUnlock", 400);
+    }
+
+    private void HandlePowerResume()
+    {
+        if (_exiting || _pausedForLock)
         {
-            if (_exiting) return;
+            // Never clear _pausedForLock on WM_POWERBROADCAST: Windows resumes into the lock screen first,
+            // and WTS_SESSION_UNLOCK will fire once the user actually unlocks.
+            DebugLogger.Log("Session", "PowerResume ignored while session is still locked.");
+            return;
+        }
+        ScheduleResumeAfterDelay("PowerResume", 400);
+    }
+
+    private void ScheduleResumeAfterDelay(string reason, int delayMs)
+    {
+        int gen = Interlocked.Increment(ref _unlockDebounceGen);
+        Task.Delay(delayMs).ContinueWith(_ =>
+        {
+            if (_exiting || _pausedForLock || gen != Volatile.Read(ref _unlockDebounceGen)) return;
             try
             {
                 _settingsWindow.Dispatcher.BeginInvoke(() =>
                 {
-                    if (_exiting) return;
+                    if (_exiting || _pausedForLock || gen != Volatile.Read(ref _unlockDebounceGen)) return;
                     _mouseHook.EnsureHookHealthy();
-                    HandleSafeModeReset(wasLocked ? "SessionUnlock" : "PowerResume");
+                    HandleSafeModeReset(reason);
                     if (_settings.Enabled)
                     {
                         _driver.ResumeFromPause();
-                        _indicator?.HandleSleepStateChanged(_sleepDetector.IsSleeping);
+                        bool sleeping = _sleepDetector.IsSleeping;
+                        _indicator?.HandleSleepStateChanged(sleeping);
+                        _edgeGlow?.HandleSleepStateChanged(sleeping);
                     }
+                });
+            }
+            catch { }
+        });
+    }
+
+    private void ScheduleSafeModeReset(string reason)
+    {
+        if (_exiting || _pausedForLock) return;
+        if (reason.StartsWith("ExplorerRestart", StringComparison.OrdinalIgnoreCase))
+        {
+            HandleSafeModeReset(reason);
+            return;
+        }
+        // Coalesce burst WM_DISPLAYCHANGE + WM_DPICHANGED + SPI_SETWORKAREA into a single reset after 180ms.
+        int gen = Interlocked.Increment(ref _displayResetDebounceGen);
+        Task.Delay(180).ContinueWith(_ =>
+        {
+            if (_exiting || _pausedForLock || gen != Volatile.Read(ref _displayResetDebounceGen)) return;
+            try
+            {
+                _settingsWindow.Dispatcher.BeginInvoke(() =>
+                {
+                    if (_exiting || _pausedForLock || gen != Volatile.Read(ref _displayResetDebounceGen)) return;
+                    HandleSafeModeReset(reason);
                 });
             }
             catch { }
@@ -573,6 +720,10 @@ public sealed class TrayHost : ApplicationContext
     private void HandleSafeModeReset(string reason)
     {
         if (_exiting || _pausedForLock) return;
+        double savedVp = _engine.CurrentViewportX;
+        bool isExplorerRestart = reason.StartsWith("ExplorerRestart", StringComparison.OrdinalIgnoreCase);
+        double targetVp = isExplorerRestart ? 0.0 : savedVp;
+
         if (_windowDriver.IsModeBActive)
         {
             _windowDriver.DeactivateModeBAndPullBack(reason);
@@ -580,11 +731,17 @@ public sealed class TrayHost : ApplicationContext
         _driver.EnterSafeModeToOrigin(reason);
         _engine.ApplySettings(_settings);
         _engine.UpdateScreenWidth(_driver.Handles.ScreenWidth, _driver.Handles.RefreshRateHz);
+        _engine.SnapTo(targetVp);
         _indicator?.UpdateGeometry();
+        _edgeGlow?.RefreshGeometry();
+
+        if (!_settings.Enabled) return;
+
         _driver.ForceRecaptureNativeLayer();
-        if (_settings.Enabled && _settings.WorkMode == WorkMode.ModeB_Ultrawide)
+        _driver.RefreshCurrentFrame();
+        if (_settings.WorkMode == WorkMode.ModeB_Ultrawide)
         {
-            _windowDriver.ActivateModeB(0);
+            _windowDriver.ActivateModeB(targetVp);
         }
     }
 
@@ -623,34 +780,47 @@ public sealed class TrayHost : ApplicationContext
         if (_exiting) return;
         _exiting = true;
 
-        // Unhook WinEvent / mouse hooks BEFORE disposing indicator so late events never hit disposed handles
-        _sleepDetector.Dispose();
-        _mouseHook.Dispose();
-        _engine.Dispose();
-        _indicator?.Dispose();
+        DebugLogger.Log("Shutdown", $"PerformSafeShutdown(exitApp={exitApp}, restoreBackup={restoreFromPermanentBackup}) starting.");
+        try { Loc.LanguageChanged -= _onLanguageChangedHandler; } catch { }
+        try { _sleepDetector.SleepStateChanged -= _onSleepStateChangedHandler; } catch { }
+        try { AppSettings.FlushPendingSave(); _settings.SaveImmediate(); } catch { }
 
-        _windowDriver.DeactivateModeBAndPullBack("Shutdown");
-        _windowDriver.Dispose();
+        // Ordered, idempotent, fault-isolated cleanup:
+        // 1. Stop input sources first so no new callbacks arrive during teardown.
+        try { _sleepDetector.Dispose(); } catch { }
+        try { _mouseHook.Dispose(); } catch { }
 
-        if (restoreFromPermanentBackup)
+        // 2. Stop animation production & overlay strips BEFORE disposing engine/driver.
+        try { _indicator?.Dispose(); } catch { }
+        try { _edgeGlow?.Dispose(); } catch { }
+        try { _engine.Dispose(); } catch { }
+
+        // 3. Mode B pullback through its single-writer worker (with timeout + non-blocking fallback).
+        try { _windowDriver.DeactivateModeBAndPullBack("Shutdown"); } catch { }
+        try { _windowDriver.Dispose(); } catch { }
+
+        // 4. Restore native desktop visibility, then dispose driver.
+        try
         {
-            _driver.RestoreFromPermanentBackup();
-            StatePersistence.ReleaseRunLock();
+            if (restoreFromPermanentBackup) _driver.RestoreFromPermanentBackup();
+            else _driver.RestoreNativeLayout();
         }
-        else
-        {
-            _driver.RestoreNativeLayout();
-        }
-        _driver.Dispose();
+        catch { }
+        try { _driver.Dispose(); } catch { }
+        try { StatePersistence.ReleaseRunLock(); } catch { }
 
-        _settingsWindow.ForceClose();
-        _visualHud.Dispose();
-        _debugWindow.ForceClose();
-        _debugWindow.Dispose();
-        _trayIcon.Visible = false;
-        _trayIcon.Dispose();
-        _currentTrayIcon.Dispose();
-        _msgWindow.Dispose();
+        // 5. UI surfaces & tray icon.
+        try { _settingsWindow.ForceClose(); } catch { }
+        try { _visualHud.Dispose(); } catch { }
+        try { _debugWindow.ForceClose(); } catch { }
+        try { _debugWindow.Dispose(); } catch { }
+        try { _trayIcon.Visible = false; _trayIcon.Dispose(); } catch { }
+        try { _contextMenu.Dispose(); } catch { }
+        try { _boldMenuFont.Dispose(); } catch { }
+        try { _currentTrayIcon.Dispose(); } catch { }
+        try { _msgWindow.Dispose(); } catch { }
+
+        DebugLogger.Log("Shutdown", "PerformSafeShutdown cleanup finished.");
 
         if (exitApp)
         {

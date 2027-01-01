@@ -14,7 +14,7 @@
     <AssemblyName>LooongWindow</AssemblyName>
     <RootNamespace>WideWindow</RootNamespace>
     <Version>1.0.0</Version>
-    <Product>LooongWindow (长长长窗口)</Product>
+    <Product>LooongWindow</Product>
     <Authors>tjh01a</Authors>
     <Description>Native-grade ultrawide virtual desktop viewport for Windows 11.</Description>
     <RepositoryUrl>https://github.com/tjh01a/LooongWindow</RepositoryUrl>

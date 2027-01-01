@@ -18,7 +18,10 @@ public sealed class WindowRecoverySnapshot
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
     public int ScreenWidth { get; set; }
     public int ScreenHeight { get; set; }
+    public int WorkLeft { get; set; }
+    public int WorkTop { get; set; }
     public int WorkWidth { get; set; }
     public int WorkHeight { get; set; }
+    public int OwnerPid { get; set; }
     public List<SavedWindowState> Windows { get; set; } = new();
 }

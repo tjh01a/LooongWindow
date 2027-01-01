@@ -8,14 +8,16 @@ using WideWindow.Interop;
 namespace WideWindow.Input;
 
 /// <summary>
-/// Ultra-lightweight WH_MOUSE_LL hook for Route A:
-/// - Only inspects WM_MOUSEWHEEL (~1ns cached sleep read, zero click/drag interception!).
-/// - Allows scrolling the desktop canvas even when another non-maximized window has focus,
-///   plus global Alt+Wheel (configurable modifier) from anywhere.
-/// - Automatically passes through whenever a context menu or popup menu is open or SleepDetector is active.
+/// Ultra-lightweight WH_MOUSE_LL hook running on a dedicated message-pump thread (never starved by UI file I/O, PrintWindow, or SetWindowPos).
+/// - Wheel interception logic is identical to existing Route A behavior; Shift/Ctrl pass-through preserved.
+/// - Supports bottom/top/left/right taskbar hotzones.
+/// - Health re-install is marshaled to the owning hook thread via PostThreadMessage.
 /// </summary>
 public sealed class MouseHookService : IDisposable
 {
+    private const uint WmAppReinstallHook = Win32.WM_APP + 31;
+    private const uint WmAppStopHookThread = Win32.WM_APP + 32;
+
     private readonly Func<DesktopHandles> _handlesProvider;
     private readonly Func<IntPtr> _overlayHwndProvider;
     private readonly Func<bool> _isOverlayVisibleProvider;
@@ -24,14 +26,20 @@ public sealed class MouseHookService : IDisposable
     private readonly AppSettings _settings;
     private readonly Win32.LowLevelMouseProc _hookCallback;
 
+    private Thread? _hookThread;
+    private int _hookThreadNativeId;
+    private readonly ManualResetEventSlim _hookThreadReady = new(false);
+    private string? _hookInstallError;
     private IntPtr _hookHandle;
-    private bool _disposed;
+    private volatile bool _disposed;
+    private int _disposeSignaled;
 
-    public bool VerboseWheelLog { get; set; } = false; // Default off in production to keep WH_MOUSE_LL nanosecond-fast & avoid disk I/O (P2-4)
+    public bool VerboseWheelLog { get; set; }
     public DebugVisualHud? VisualHud { get; set; }
 
     public event Action<int>? ScrollImpulse;
     public event Action? HotzoneWheelTriggered;
+    public event Action? MouseButtonDown;
 
     public MouseHookService(
         Func<DesktopHandles> handlesProvider,
@@ -52,42 +60,126 @@ public sealed class MouseHookService : IDisposable
 
     public void Start()
     {
-        if (_hookHandle != IntPtr.Zero) return;
+        if (_disposed) return;
+        if (_hookThread != null)
+        {
+            EnsureHookHealthy();
+            return;
+        }
 
-        using var process = Process.GetCurrentProcess();
-        using var module = process.MainModule;
-        IntPtr hMod = Win32.GetModuleHandle(module?.ModuleName);
+        _hookInstallError = null;
+        _hookThreadReady.Reset();
+        var t = new Thread(HookThreadMain)
+        {
+            Name = "LooongWindow.MouseHookPump",
+            IsBackground = true,
+            Priority = ThreadPriority.AboveNormal
+        };
+        _hookThread = t;
+        t.Start();
+        bool ready = _hookThreadReady.Wait(4000);
+
+        if (!ready || !string.IsNullOrEmpty(_hookInstallError))
+        {
+            string err = _hookInstallError ?? "Timed out waiting for WH_MOUSE_LL hook thread startup.";
+            int tid = Volatile.Read(ref _hookThreadNativeId);
+            if (tid != 0) Win32.PostThreadMessage((uint)tid, WmAppStopHookThread, IntPtr.Zero, IntPtr.Zero);
+            _hookThread = null;
+            Volatile.Write(ref _hookThreadNativeId, 0);
+            throw new InvalidOperationException(err);
+        }
+    }
+
+    private void HookThreadMain()
+    {
+        // Force creation of the Win32 message queue BEFORE publishing thread id and signaling ready.
+        Win32.PeekMessage(out _, IntPtr.Zero, 0, 0, Win32.PM_NOREMOVE);
+        Volatile.Write(ref _hookThreadNativeId, (int)Win32.GetCurrentThreadId());
+        InstallHookNative();
+        _hookThreadReady.Set();
+
+        while (Win32.GetMessage(out Win32.MSG msg, IntPtr.Zero, 0, 0) > 0)
+        {
+            if (msg.message == WmAppReinstallHook)
+            {
+                UninstallHookNative();
+                InstallHookNative();
+                continue;
+            }
+            if (msg.message == WmAppStopHookThread)
+            {
+                UninstallHookNative();
+                Win32.PostQuitMessage(0);
+                break;
+            }
+            Win32.TranslateMessage(ref msg);
+            Win32.DispatchMessage(ref msg);
+        }
+
+        UninstallHookNative();
+    }
+
+    private void InstallHookNative()
+    {
+        if (_hookHandle != IntPtr.Zero) return;
+        IntPtr hMod = Win32.GetModuleHandle(null);
 
         _hookHandle = Win32.SetWindowsHookEx(Win32.WH_MOUSE_LL, _hookCallback, hMod, 0);
         if (_hookHandle == IntPtr.Zero)
         {
-            throw new InvalidOperationException($"Failed to install WH_MOUSE_LL hook, Win32 error {Marshal.GetLastWin32Error()}.");
+            int err = Marshal.GetLastWin32Error();
+            _hookInstallError = $"Failed to install WH_MOUSE_LL hook, Win32 error {err}.";
+            DebugLogger.Log("Hook", _hookInstallError);
         }
+        else
+        {
+            DebugLogger.Log("Hook", $"WH_MOUSE_LL installed on dedicated pump thread (tid={_hookThreadNativeId}, handle=0x{_hookHandle.ToInt64():X})");
+        }
+    }
 
-        DebugLogger.Log("Hook", $"WH_MOUSE_LL installed successfully (handle=0x{_hookHandle.ToInt64():X})");
+    private void UninstallHookNative()
+    {
+        if (_hookHandle != IntPtr.Zero)
+        {
+            try { Win32.UnhookWindowsHookEx(_hookHandle); } catch { }
+            _hookHandle = IntPtr.Zero;
+        }
     }
 
     private IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0)
+        try
         {
-            uint msg = (uint)wParam;
-            if (msg == Win32.WM_MOUSEWHEEL)
+            if (nCode >= 0)
             {
-                if (TryHandleMouseWheel(lParam))
+                uint msg = (uint)wParam;
+                if (msg == Win32.WM_MOUSEWHEEL)
                 {
-                    return (IntPtr)1;
+                    if (TryHandleMouseWheel(lParam)) return (IntPtr)1;
+                }
+                else if (msg == Win32.WM_LBUTTONDOWN || msg == Win32.WM_LBUTTONUP ||
+                         msg == Win32.WM_RBUTTONDOWN || msg == Win32.WM_RBUTTONUP)
+                {
+                    bool isDown = msg == Win32.WM_LBUTTONDOWN || msg == Win32.WM_RBUTTONDOWN;
+                    var btnHandler = isDown ? MouseButtonDown : null;
+                    if (btnHandler != null)
+                    {
+                        // Never run arbitrary subscribers synchronously inside WH_MOUSE_LL (risks LowLevelHooksTimeout).
+                        ThreadPool.QueueUserWorkItem(static h => { try { ((Action)h!)(); } catch { } }, btnHandler);
+                    }
+
+                    if (VisualHud is { IsEnabled: true } hud)
+                    {
+                        var hs = Marshal.PtrToStructure<Win32.MSLLHOOKSTRUCT>(lParam);
+                        bool isRight = msg == Win32.WM_RBUTTONDOWN || msg == Win32.WM_RBUTTONUP;
+                        hud.NotifyMouseButton(hs.pt.X, hs.pt.Y, isRight, isDown);
+                    }
                 }
             }
-            else if (VisualHud is { IsEnabled: true } hud &&
-                (msg == Win32.WM_LBUTTONDOWN || msg == Win32.WM_LBUTTONUP ||
-                 msg == Win32.WM_RBUTTONDOWN || msg == Win32.WM_RBUTTONUP))
-            {
-                var hs = Marshal.PtrToStructure<Win32.MSLLHOOKSTRUCT>(lParam);
-                bool isRight = msg == Win32.WM_RBUTTONDOWN || msg == Win32.WM_RBUTTONUP;
-                bool isDown = msg == Win32.WM_LBUTTONDOWN || msg == Win32.WM_RBUTTONDOWN;
-                hud.NotifyMouseButton(hs.pt.X, hs.pt.Y, isRight, isDown);
-            }
+        }
+        catch
+        {
+            // Never let exceptions cross native user32 callback boundary.
         }
 
         return Win32.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
@@ -113,7 +205,6 @@ public sealed class MouseHookService : IDisposable
             return false;
         }
 
-        // Never intercept while a context menu or popup menu is active
         var guiInfo = new Win32.GUITHREADINFO { cbSize = Marshal.SizeOf<Win32.GUITHREADINFO>() };
         if (Win32.GetGUIThreadInfo(0, ref guiInfo) &&
             (guiInfo.flags & (Win32.GUI_INMENUMODE | Win32.GUI_POPUPMENUMODE)) != 0)
@@ -122,7 +213,6 @@ public sealed class MouseHookService : IDisposable
             return false;
         }
 
-        // Global modifier + wheel (default Alt + Wheel anywhere)
         if (IsConfiguredModifierPressed(_settings.GlobalModifierKey))
         {
             RecordWheelDecision(wheelDelta, hookStruct.pt, IntPtr.Zero, $"INTERCEPTED(Mod:{_settings.GlobalModifierKey})", true);
@@ -130,17 +220,21 @@ public sealed class MouseHookService : IDisposable
             return true;
         }
 
-        // Preserve Ctrl+Wheel if Ctrl isn't the configured modifier
         if (_settings.GlobalModifierKey != ScrollModifierKey.Ctrl && IsKeyDown(Win32.VK_CONTROL))
         {
             RecordWheelDecision(wheelDelta, hookStruct.pt, IntPtr.Zero, "PASSED(CtrlMod)", false);
             return false;
         }
 
-        // Bottom taskbar-edge hotzone check (even when a normal non-maximized window covers the desktop!)
-        if (IsInBottomHotzone(hookStruct.pt))
+        if (_settings.GlobalModifierKey != ScrollModifierKey.Shift && IsKeyDown(Win32.VK_SHIFT))
         {
-            RecordWheelDecision(wheelDelta, hookStruct.pt, IntPtr.Zero, "INTERCEPTED(BottomHotzone)", true);
+            RecordWheelDecision(wheelDelta, hookStruct.pt, IntPtr.Zero, "PASSED(ShiftMod)", false);
+            return false;
+        }
+
+        if (IsInTaskbarHotzone(hookStruct.pt))
+        {
+            RecordWheelDecision(wheelDelta, hookStruct.pt, IntPtr.Zero, "INTERCEPTED(TaskbarHotzone)", true);
             HotzoneWheelTriggered?.Invoke();
             ScrollImpulse?.Invoke(wheelDelta);
             return true;
@@ -171,26 +265,48 @@ public sealed class MouseHookService : IDisposable
     public void EnsureHookHealthy()
     {
         if (_disposed) return;
-        if (_hookHandle != IntPtr.Zero)
+        int tid = Volatile.Read(ref _hookThreadNativeId);
+        if (tid != 0 && _hookThread != null)
         {
-            Win32.UnhookWindowsHookEx(_hookHandle);
-            _hookHandle = IntPtr.Zero;
+            // Must unhook + reinstall ON the hook's owning message-pump thread.
+            Win32.PostThreadMessage((uint)tid, WmAppReinstallHook, IntPtr.Zero, IntPtr.Zero);
         }
-        Start();
+        else
+        {
+            Start();
+        }
     }
 
-    private bool IsInBottomHotzone(Win32.POINT pt)
+    private bool IsInTaskbarHotzone(Win32.POINT pt)
     {
         var h = _handlesProvider();
         int hotzonePx = Math.Max(4, (int)Math.Round(_settings.BottomHotzoneLogicalPx * (Math.Max(96u, h.Dpi) / 96.0)));
-        if (pt.X < h.WorkLeft || pt.X > h.WorkRight) return false;
-        int edgeY = h.WorkBottom;
-        // Avoid competing with Win11's bottom 2px auto-hide taskbar reveal strip (P1-4)
-        if (h.IsTaskbarAutoHide && h.TaskbarEdge == Win32.ABE_BOTTOM)
+        bool autoHide = h.IsTaskbarAutoHide;
+
+        switch (h.TaskbarEdge)
         {
-            return pt.Y >= edgeY - hotzonePx - 6 && pt.Y <= edgeY - 3;
+            case Win32.ABE_LEFT:
+                if (pt.Y < h.WorkTop || pt.Y > h.WorkBottom) return false;
+                return autoHide
+                    ? (pt.X >= h.WorkLeft + 3 && pt.X <= h.WorkLeft + 6 + hotzonePx)
+                    : (pt.X >= h.WorkLeft - 2 && pt.X <= h.WorkLeft + hotzonePx);
+            case Win32.ABE_RIGHT:
+                if (pt.Y < h.WorkTop || pt.Y > h.WorkBottom) return false;
+                return autoHide
+                    ? (pt.X >= h.WorkRight - 6 - hotzonePx && pt.X <= h.WorkRight - 3)
+                    : (pt.X >= h.WorkRight - hotzonePx && pt.X <= h.WorkRight + 2);
+            case Win32.ABE_TOP:
+                if (pt.X < h.WorkLeft || pt.X > h.WorkRight) return false;
+                return autoHide
+                    ? (pt.Y >= h.WorkTop + 3 && pt.Y <= h.WorkTop + 6 + hotzonePx)
+                    : (pt.Y >= h.WorkTop - 2 && pt.Y <= h.WorkTop + hotzonePx);
+            case Win32.ABE_BOTTOM:
+            default:
+                if (pt.X < h.WorkLeft || pt.X > h.WorkRight) return false;
+                return autoHide
+                    ? (pt.Y >= h.WorkBottom - hotzonePx - 6 && pt.Y <= h.WorkBottom - 3)
+                    : (pt.Y >= h.WorkBottom - hotzonePx && pt.Y <= h.WorkBottom + 2);
         }
-        return pt.Y >= edgeY - hotzonePx && pt.Y <= edgeY + 2;
     }
 
     private bool IsDesktopOrCanvasHandle(IntPtr target)
@@ -198,26 +314,15 @@ public sealed class MouseHookService : IDisposable
         if (target == IntPtr.Zero) return false;
 
         IntPtr canvas = _overlayHwndProvider();
-        if (canvas != IntPtr.Zero && target == canvas && _isOverlayVisibleProvider())
-        {
-            return true;
-        }
+        if (canvas != IntPtr.Zero && target == canvas && _isOverlayVisibleProvider()) return true;
 
         var handles = _handlesProvider();
-        if (target == handles.ListView ||
-            target == handles.DefView ||
-            target == handles.Progman ||
-            (handles.DesktopWorkerW != IntPtr.Zero && target == handles.DesktopWorkerW))
-        {
-            return true;
-        }
+        if (target == handles.ListView || target == handles.DefView || target == handles.Progman ||
+            (handles.DesktopWorkerW != IntPtr.Zero && target == handles.DesktopWorkerW)) return true;
 
         IntPtr root = Win32.GetAncestor(target, Win32.GA_ROOT);
         if (root != IntPtr.Zero && (root == handles.Progman ||
-            (handles.DesktopWorkerW != IntPtr.Zero && root == handles.DesktopWorkerW)))
-        {
-            return true;
-        }
+            (handles.DesktopWorkerW != IntPtr.Zero && root == handles.DesktopWorkerW))) return true;
 
         return Win32.GetClassNameString(target) == "WPEDesktopDX11Window";
     }
@@ -226,23 +331,20 @@ public sealed class MouseHookService : IDisposable
     {
         if (intercepted) DebugLogger.Telemetry.WheelEventsIntercepted++;
 
-        string summary;
+        bool hudActive = VisualHud is { IsEnabled: true };
         if (VerboseWheelLog)
         {
             string hitInfo = hit == IntPtr.Zero ? "-" : $"0x{hit.ToInt64():X}[{Win32.GetClassNameString(hit)}]";
-            summary = $"delta={delta} pt=({pt.X},{pt.Y}) hit={hitInfo} -> {decision}";
+            string summary = $"delta={delta} pt=({pt.X},{pt.Y}) hit={hitInfo} -> {decision}";
             DebugLogger.Log("Wheel", summary);
+            DebugLogger.Telemetry.LastWheelDecision = summary;
         }
-        else
+        else if (intercepted || hudActive)
         {
-            summary = $"delta={delta} pt=({pt.X},{pt.Y}) -> {decision}";
+            DebugLogger.Telemetry.LastWheelDecision = decision;
         }
 
-        DebugLogger.Telemetry.LastWheelDecision = summary;
-        if (VisualHud is { IsEnabled: true } hud)
-        {
-            hud.NotifyWheel(pt.X, pt.Y, delta, decision, intercepted);
-        }
+        if (hudActive) VisualHud!.NotifyWheel(pt.X, pt.Y, delta, decision, intercepted);
     }
 
     private static bool IsConfiguredModifierPressed(ScrollModifierKey key) => key switch
@@ -257,12 +359,18 @@ public sealed class MouseHookService : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
+        if (Interlocked.Exchange(ref _disposeSignaled, 1) != 0) return;
         _disposed = true;
-        if (_hookHandle != IntPtr.Zero)
+        int tid = Volatile.Read(ref _hookThreadNativeId);
+        if (_hookThread != null && tid != 0)
         {
-            Win32.UnhookWindowsHookEx(_hookHandle);
-            _hookHandle = IntPtr.Zero;
+            Win32.PostThreadMessage((uint)tid, WmAppStopHookThread, IntPtr.Zero, IntPtr.Zero);
+            bool exited = _hookThread.Join(2000);
+            if (exited) { try { _hookThreadReady.Dispose(); } catch { } }
+        }
+        else
+        {
+            try { _hookThreadReady.Dispose(); } catch { }
         }
     }
 }

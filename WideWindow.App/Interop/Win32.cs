@@ -23,6 +23,8 @@ internal static class Win32
     public const uint WM_SETCURSOR = 0x0020;
     public const uint WM_NCHITTEST = 0x0084;
     public const uint WM_KEYDOWN = 0x0100;
+    public const uint WM_CHAR = 0x0102;
+    public const uint WM_SYSKEYDOWN = 0x0104;
     public const int HTTRANSPARENT = -1;
     public const int HTCLIENT = 1;
     public const int IDC_ARROW = 32512;
@@ -55,12 +57,14 @@ internal static class Win32
     public const int NOTIFY_FOR_THIS_SESSION = 0;
     public const uint SPI_SETWORKAREA = 0x002F;
     public const uint GA_ROOT = 2;
+    public const int SM_SWAPBUTTON = 23;
     public const int SM_CXDRAG = 68;
     public const int SM_CYDRAG = 69;
     public const int SM_XVIRTUALSCREEN = 76;
     public const int SM_YVIRTUALSCREEN = 77;
     public const int SM_CXVIRTUALSCREEN = 78;
     public const int SM_CYVIRTUALSCREEN = 79;
+    public const uint PM_NOREMOVE = 0x0000;
 
     // AppBar (Taskbar state & edge)
     public const uint ABM_GETSTATE = 0x00000004;
@@ -90,6 +94,7 @@ internal static class Win32
     public const uint LVIS_FOCUSED = 0x0001;
 
     // DWM window attributes
+    public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
     public const int DWMWA_CLOAKED = 14;
     public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
     public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
@@ -211,6 +216,49 @@ internal static class Win32
 
     // SendMessageTimeout flags
     public const uint SMTO_ABORTIFHUNG = 0x0002;
+    public const uint SMTO_BLOCK = 0x0001;
+    public const uint MONITOR_DEFAULTTONULL = 0x00000000;
+    public const uint WM_GETTEXT = 0x000D;
+    public const uint WM_GETTEXTLENGTH = 0x000E;
+    public const uint WM_QUIT = 0x0012;
+    public const uint WM_APP = 0x8000;
+    public const int VK_LWIN = 0x5B;
+    public const int VK_RWIN = 0x5C;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MSG
+    {
+        public IntPtr hwnd;
+        public uint message;
+        public IntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public POINT pt;
+    }
+
+    [DllImport("user32.dll")]
+    public static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+    [DllImport("user32.dll")]
+    public static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+    [DllImport("user32.dll")]
+    public static extern bool TranslateMessage(ref MSG lpMsg);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr DispatchMessage(ref MSG lpMsg);
+
+    [DllImport("user32.dll")]
+    public static extern bool PostThreadMessage(uint idThread, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern void PostQuitMessage(int nExitCode);
+
+    [DllImport("kernel32.dll")]
+    public static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr MonitorFromRect(ref RECT lprc, uint dwFlags);
 
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
     public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -443,10 +491,33 @@ internal static class Win32
     [DllImport("user32.dll")]
     public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr SendMessageTimeout(
         IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam,
         uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
+    [DllImport("user32.dll")]
+    public static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct WINDOWPLACEMENT
+    {
+        public int length;
+        public int flags;
+        public int showCmd;
+        public POINT ptMinPosition;
+        public POINT ptMaxPosition;
+        public RECT rcNormalPosition;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
 
     [DllImport("user32.dll")]
     public static extern bool InvalidateRect(IntPtr hWnd, IntPtr lpRect, bool bErase);
@@ -482,6 +553,9 @@ internal static class Win32
 
     [DllImport("user32.dll")]
     public static extern bool GetCursorPos(out POINT lpPoint);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SetFocus(IntPtr hWnd);
 
     [DllImport("user32.dll")]
     public static extern IntPtr SetCapture(IntPtr hWnd);
@@ -521,6 +595,35 @@ internal static class Win32
         public int cyTopHeight;
         public int cyBottomHeight;
     }
+
+    public const uint DWM_TNP_RECTDESTINATION = 0x00000001;
+    public const uint DWM_TNP_RECTSOURCE = 0x00000002;
+    public const uint DWM_TNP_OPACITY = 0x00000004;
+    public const uint DWM_TNP_VISIBLE = 0x00000008;
+    public const uint DWM_TNP_SOURCECLIENTAREAONLY = 0x00000010;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DWM_THUMBNAIL_PROPERTIES
+    {
+        public uint dwFlags;
+        public RECT rcDestination;
+        public RECT rcSource;
+        public byte opacity;
+        [MarshalAs(UnmanagedType.Bool)] public bool fVisible;
+        [MarshalAs(UnmanagedType.Bool)] public bool fSourceClientAreaOnly;
+    }
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmRegisterThumbnail(IntPtr hwndDestination, IntPtr hwndSource, out IntPtr phThumbnailId);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmUnregisterThumbnail(IntPtr hThumbnailId);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmUpdateThumbnailProperties(IntPtr hThumbnailId, ref DWM_THUMBNAIL_PROPERTIES ptnProperties);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmQueryThumbnailSourceSize(IntPtr hThumbnailId, out SIZE_WIN32 pSize);
 
     [DllImport("dwmapi.dll")]
     public static extern int DwmExtendFrameIntoClientArea(IntPtr hWnd, ref MARGINS pMarInset);
@@ -732,11 +835,103 @@ internal static class Win32
 
     public static string GetWindowTextString(IntPtr hWnd)
     {
+        return GetWindowTextSafe(hWnd, 40);
+    }
+
+    /// <summary>
+    /// Cross-process safe window title read using SendMessageTimeout(SMTO_ABORTIFHUNG|SMTO_BLOCK).
+    /// Never hangs the UI or worker thread when the target application's message loop is busy/stalled.
+    /// </summary>
+    public static string GetWindowTextSafe(IntPtr hWnd, uint timeoutMs)
+    {
         if (hWnd == IntPtr.Zero) return string.Empty;
-        var sb = new StringBuilder(256);
-        int len = GetWindowText(hWnd, sb, sb.Capacity);
-        return len > 0 ? sb.ToString(0, len) : string.Empty;
+        const int maxChars = 256;
+        char[] buf = new char[maxChars];
+        GCHandle handle = GCHandle.Alloc(buf, GCHandleType.Pinned);
+        try
+        {
+            IntPtr ptr = handle.AddrOfPinnedObject();
+            IntPtr r = SendMessageTimeout(hWnd, WM_GETTEXT, (IntPtr)maxChars, ptr,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, timeoutMs, out IntPtr written);
+            if (r == IntPtr.Zero) return string.Empty;
+            int len = (int)written.ToInt64();
+            if (len <= 0) return string.Empty;
+            len = Math.Min(len, maxChars - 1);
+            int nul = Array.IndexOf(buf, '\0', 0, len);
+            if (nul >= 0) len = nul;
+            return len > 0 ? new string(buf, 0, len) : string.Empty;
+        }
+        catch
+        {
+            return string.Empty;
+        }
+        finally
+        {
+            if (handle.IsAllocated) handle.Free();
+        }
     }
 
     public static short GetWheelDelta(uint mouseData) => unchecked((short)((mouseData >> 16) & 0xFFFF));
+
+    // ---- Windows 11 EcoQoS / Power Throttling opt-out (keeps background render/move threads at full speed) ----
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_POWER_THROTTLING_STATE
+    {
+        public uint Version;
+        public uint ControlMask;
+        public uint StateMask;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct THREAD_POWER_THROTTLING_STATE
+    {
+        public uint Version;
+        public uint ControlMask;
+        public uint StateMask;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessInformation(IntPtr hProcess, int processInformationClass, ref PROCESS_POWER_THROTTLING_STATE state, uint size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetThreadInformation(IntPtr hThread, int threadInformationClass, ref THREAD_POWER_THROTTLING_STATE state, uint size);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentThread();
+
+    /// <summary>Disable EcoQoS execution-speed throttling for this process (Windows 11 otherwise throttles non-foreground work).</summary>
+    public static void DisableProcessEcoQoS()
+    {
+        try
+        {
+            var st = new PROCESS_POWER_THROTTLING_STATE
+            {
+                Version = 1,          // PROCESS_POWER_THROTTLING_CURRENT_VERSION
+                ControlMask = 1,      // PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                StateMask = 0         // 0 = never throttle execution speed
+            };
+            SetProcessInformation(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, ref st, (uint)Marshal.SizeOf<PROCESS_POWER_THROTTLING_STATE>());
+        }
+        catch { }
+    }
+
+    /// <summary>Disable EcoQoS execution-speed throttling on the calling thread only.</summary>
+    public static void DisableCurrentThreadEcoQoS()
+    {
+        try
+        {
+            var st = new THREAD_POWER_THROTTLING_STATE
+            {
+                Version = 1,
+                ControlMask = 1,
+                StateMask = 0
+            };
+            SetThreadInformation(GetCurrentThread(), 1 /* ThreadPowerThrottling */, ref st, (uint)Marshal.SizeOf<THREAD_POWER_THROTTLING_STATE>());
+        }
+        catch { }
+    }
 }

@@ -28,6 +28,13 @@ public sealed class DebugWindow : Form
     private readonly CheckBox _pixelSnapCheck;
     private readonly CheckBox _bypassSleepCheck;
     private readonly CheckBox _verboseWheelCheck;
+    private bool _userVerboseWheel;
+    private bool _syncingUi;
+    private string _lastTelemetryText = string.Empty;
+    private readonly Font _uiFont;
+    private readonly Font _boldUiFont;
+    private readonly Font _monoFont;
+    private readonly Font _logMonoFont;
     private readonly CheckBox _skipOffscreenCheck;
     private readonly CheckBox _stutterLogCheck;
     private readonly ComboBox _winMoveModeCombo;
@@ -62,13 +69,17 @@ public sealed class DebugWindow : Form
         _onModeChanged = onModeChanged;
 
         Text = "LooongWindow 调试台 · 实时性能与诊断";
-        Width = 780;
-        Height = 620;
+        Width = 840;
+        Height = 760;
         MinimumSize = new Size(660, 480);
         StartPosition = FormStartPosition.Manual;
         var wa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1080);
-        Location = new Point(Math.Max(20, wa.Right - Width - 30), Math.Max(20, wa.Bottom - Height - 30));
-        Font = new Font("Segoe UI", 9f);
+        Location = new Point(Math.Max(wa.Left + 20, wa.Right - Width - 30), Math.Max(wa.Top + 20, wa.Bottom - Height - 30));
+        _uiFont = new Font("Segoe UI", 9f);
+        _boldUiFont = new Font(_uiFont, FontStyle.Bold);
+        _monoFont = new Font("Consolas", 9f);
+        _logMonoFont = new Font("Consolas", 8.5f);
+        Font = _uiFont;
         TopMost = true;
 
         var root = new TableLayoutPanel
@@ -86,9 +97,6 @@ public sealed class DebugWindow : Form
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 215));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-
-        Width = 840;
-        Height = 760;
 
         // Row 0: Engine selector & toggles
         var row0 = new FlowLayoutPanel
@@ -115,9 +123,10 @@ public sealed class DebugWindow : Form
             "模式 A: 纯桌面图标横滚 (窗口不动)",
             "模式 B: 虚拟带鱼屏 (图标 + 窗口同步)"
         });
-        _modeCombo.SelectedIndex = (int)_settings.WorkMode;
+        _modeCombo.SelectedIndex = Math.Clamp((int)_settings.WorkMode, 0, _modeCombo.Items.Count - 1);
         _modeCombo.SelectedIndexChanged += (_, _) =>
         {
+            if (_syncingUi) return;
             if (_modeCombo.SelectedIndex >= 0)
             {
                 _onModeChanged((WorkMode)_modeCombo.SelectedIndex);
@@ -126,7 +135,7 @@ public sealed class DebugWindow : Form
         };
         row0.Controls.Add(_modeCombo);
 
-        _pixelSnapCheck = new CheckBox { Text = "像素对齐(锐利)", AutoSize = true, Checked = true, Margin = new Padding(8, 4, 4, 0) };
+        _pixelSnapCheck = new CheckBox { Text = "像素对齐(锐利)", AutoSize = true, Checked = _driver.GpuRenderer?.PixelSnapPointSample ?? true, Margin = new Padding(8, 4, 4, 0) };
         _pixelSnapCheck.CheckedChanged += (_, _) =>
         {
             if (_driver.GpuRenderer != null) _driver.GpuRenderer.PixelSnapPointSample = _pixelSnapCheck.Checked;
@@ -138,16 +147,23 @@ public sealed class DebugWindow : Form
         _topMostCheck.CheckedChanged += (_, _) => TopMost = _topMostCheck.Checked;
         row0.Controls.Add(_topMostCheck);
 
-        _bypassSleepCheck = new CheckBox { Text = "忽略休眠", AutoSize = true, Checked = false, Margin = new Padding(4, 4, 4, 0) };
+        _bypassSleepCheck = new CheckBox { Text = "忽略休眠", AutoSize = true, Checked = _sleepDetector.BypassSleepForDebug, Margin = new Padding(4, 4, 4, 0) };
         _bypassSleepCheck.CheckedChanged += (_, _) =>
         {
             _sleepDetector.BypassSleepForDebug = _bypassSleepCheck.Checked;
+            _sleepDetector.Refresh();
             DebugLogger.Log("Debug", $"BypassSleepForDebug = {_bypassSleepCheck.Checked}");
         };
         row0.Controls.Add(_bypassSleepCheck);
 
+        _userVerboseWheel = _mouseHook.VerboseWheelLog;
         _verboseWheelCheck = new CheckBox { Text = "滚轮日志", AutoSize = true, Checked = _mouseHook.VerboseWheelLog, Margin = new Padding(4, 4, 4, 0) };
-        _verboseWheelCheck.CheckedChanged += (_, _) => _mouseHook.VerboseWheelLog = _verboseWheelCheck.Checked;
+        _verboseWheelCheck.CheckedChanged += (_, _) =>
+        {
+            if (_syncingUi) return;
+            _userVerboseWheel = _verboseWheelCheck.Checked;
+            UpdateEffectiveVerboseWheel();
+        };
         row0.Controls.Add(_verboseWheelCheck);
 
         _hudCheck = new CheckBox
@@ -156,13 +172,14 @@ public sealed class DebugWindow : Form
             AutoSize = true,
             Checked = _visualHud?.IsEnabled ?? false,
             ForeColor = Color.FromArgb(0, 115, 200),
-            Font = new Font(Font, FontStyle.Bold),
+            Font = _boldUiFont,
             Margin = new Padding(6, 4, 0, 0)
         };
         _hudCheck.CheckedChanged += (_, _) =>
         {
+            if (_syncingUi) return;
             _visualHud?.SetEnabled(_hudCheck.Checked);
-            if (_hudCheck.Checked) _verboseWheelCheck.Checked = true;
+            UpdateEffectiveVerboseWheel();
         };
         row0.Controls.Add(_hudCheck);
 
@@ -183,10 +200,12 @@ public sealed class DebugWindow : Form
         row1.Controls.Add(MakeBtn("重抓原生截图", () => _driver.ForceRecaptureNativeLayer()));
         row1.Controls.Add(MakeBtn("还原原生桌面", () =>
         {
+            _windowDriver.DeactivateModeBAndPullBack("DebugRestoreNative");
             _engine.SnapToOrigin();
             _driver.PauseToNativeLayout();
             _settings.Enabled = false;
-            DebugLogger.Log("Manual", "Restored native layout (paused).");
+            _settings.Save();
+            DebugLogger.Log("Manual", "Restored native layout (mode B windows pulled back, paused).");
         }));
         row1.Controls.Add(MakeBtn("拉回所有窗口", () =>
         {
@@ -238,9 +257,9 @@ public sealed class DebugWindow : Form
         var omegaLbl = new Label { Text = $"弹力ω:{_settings.SmoothnessStiffness:F1}", AutoSize = true, Margin = new Padding(0, 6, 2, 0) };
         var omegaBar = new TrackBar
         {
-            Minimum = 6,
-            Maximum = 36,
-            Value = Math.Clamp((int)Math.Round(_settings.SmoothnessStiffness), 6, 36),
+            Minimum = 12, // 0.5 resolution (6.0..36.0)
+            Maximum = 72,
+            Value = Math.Clamp((int)Math.Round(_settings.SmoothnessStiffness * 2.0), 12, 72),
             Width = 105,
             TickStyle = TickStyle.None,
             AutoSize = false,
@@ -268,17 +287,17 @@ public sealed class DebugWindow : Form
             zetaLbl.Text = $"阻尼ζ:{zeta:F2}";
         }
 
-        omegaBar.Scroll += (_, _) => ApplySpring(omegaBar.Value, zetaBar.Value / 100.0);
-        zetaBar.Scroll += (_, _) => ApplySpring(omegaBar.Value, zetaBar.Value / 100.0);
+        omegaBar.Scroll += (_, _) => ApplySpring(omegaBar.Value / 2.0, zetaBar.Value / 100.0);
+        zetaBar.Scroll += (_, _) => ApplySpring(omegaBar.Value / 2.0, zetaBar.Value / 100.0);
 
         rowSpring.Controls.Add(omegaLbl);
         rowSpring.Controls.Add(omegaBar);
         rowSpring.Controls.Add(zetaLbl);
         rowSpring.Controls.Add(zetaBar);
-        rowSpring.Controls.Add(MakeBtn("Q弹果冻", () => { omegaBar.Value = 16; zetaBar.Value = 68; ApplySpring(16, 0.68); }));
-        rowSpring.Controls.Add(MakeBtn("灵巧Q弹(默认)", () => { omegaBar.Value = 17; zetaBar.Value = 78; ApplySpring(16.5, 0.78); }));
-        rowSpring.Controls.Add(MakeBtn("苹果阻尼", () => { omegaBar.Value = 15; zetaBar.Value = 90; ApplySpring(15, 0.90); }));
-        rowSpring.Controls.Add(MakeBtn("零回弹", () => { omegaBar.Value = 18; zetaBar.Value = 100; ApplySpring(18, 1.00); }));
+        rowSpring.Controls.Add(MakeBtn("Q弹果冻", () => { omegaBar.Value = 32; zetaBar.Value = 68; ApplySpring(16.0, 0.68); }));
+        rowSpring.Controls.Add(MakeBtn("灵巧Q弹(默认)", () => { omegaBar.Value = 33; zetaBar.Value = 78; ApplySpring(16.5, 0.78); }));
+        rowSpring.Controls.Add(MakeBtn("苹果阻尼", () => { omegaBar.Value = 30; zetaBar.Value = 90; ApplySpring(15.0, 0.90); }));
+        rowSpring.Controls.Add(MakeBtn("零回弹", () => { omegaBar.Value = 36; zetaBar.Value = 100; ApplySpring(18.0, 1.00); }));
 
         // Row 3: Mode B Performance Tuning & A/B Benchmark bar
         var rowPerf = new FlowLayoutPanel
@@ -293,12 +312,13 @@ public sealed class DebugWindow : Form
         _winMoveModeCombo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 225 };
         _winMoveModeCombo.Items.AddRange(new object[]
         {
-            "AsyncSWP (异步队列 · 对比)",
-            "AtomicDefer (原子同阻尼 · 推荐)"
+            "AsyncSWP (异步队列 · 重软件易慢动作)",
+            "AtomicDefer (原子同阻尼 · 推荐默认)"
         });
-        _winMoveModeCombo.SelectedIndex = (int)_settings.WindowMoveMode;
+        _winMoveModeCombo.SelectedIndex = Math.Clamp((int)_settings.WindowMoveMode, 0, _winMoveModeCombo.Items.Count - 1);
         _winMoveModeCombo.SelectedIndexChanged += (_, _) =>
         {
+            if (_syncingUi) return;
             _settings.WindowMoveMode = (WindowMoveMode)_winMoveModeCombo.SelectedIndex;
             _settings.Save();
             _engine.ResetPerfStats();
@@ -308,11 +328,12 @@ public sealed class DebugWindow : Form
 
         rowPerf.Controls.Add(new Label { Text = "窗口Hz:", AutoSize = true, Margin = new Padding(6, 6, 2, 0) });
         _winHzCombo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 118 };
-        _winHzCombo.Items.AddRange(new object[] { "自动丝滑(推荐)", "165Hz", "120Hz", "60Hz" });
-        _winHzCombo.SelectedIndex = _settings.WindowSyncHzLimit switch { 165 => 1, 120 => 2, 60 => 3, _ => 0 };
+        _winHzCombo.Items.AddRange(new object[] { "自动丝滑(推荐)", "320Hz", "240Hz", "165Hz", "120Hz", "90Hz", "60Hz" });
+        _winHzCombo.SelectedIndex = _settings.WindowSyncHzLimit switch { 320 => 1, 240 => 2, 165 => 3, 120 => 4, 90 => 5, 60 => 6, _ => 0 };
         _winHzCombo.SelectedIndexChanged += (_, _) =>
         {
-            _settings.WindowSyncHzLimit = _winHzCombo.SelectedIndex switch { 1 => 165, 2 => 120, 3 => 60, _ => 0 };
+            if (_syncingUi) return;
+            _settings.WindowSyncHzLimit = _winHzCombo.SelectedIndex switch { 1 => 320, 2 => 240, 3 => 165, 4 => 120, 5 => 90, 6 => 60, _ => 0 };
             _settings.Save();
             _engine.ResetPerfStats();
             DebugLogger.Log("Perf", $"WindowSyncHzLimit = {_settings.WindowSyncHzLimit}");
@@ -329,7 +350,7 @@ public sealed class DebugWindow : Form
         };
         rowPerf.Controls.Add(_skipOffscreenCheck);
 
-        _stutterLogCheck = new CheckBox { Text = "卡顿自动日志", AutoSize = true, Checked = true, Margin = new Padding(4, 4, 4, 0) };
+        _stutterLogCheck = new CheckBox { Text = "卡顿自动日志", AutoSize = true, Checked = DebugLogger.Telemetry.AutoLogStutters, Margin = new Padding(4, 4, 4, 0) };
         _stutterLogCheck.CheckedChanged += (_, _) => DebugLogger.Telemetry.AutoLogStutters = _stutterLogCheck.Checked;
         rowPerf.Controls.Add(_stutterLogCheck);
 
@@ -369,7 +390,7 @@ public sealed class DebugWindow : Form
         rowStage3.Controls.Add(new Label { Text = "跳转手势:", AutoSize = true, Margin = new Padding(4, 6, 2, 0) });
         var gestureCombo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 112 };
         gestureCombo.Items.AddRange(new object[] { "双击跳转(默认)", "单击跳转" });
-        gestureCombo.SelectedIndex = (int)_settings.IndicatorJumpGesture;
+        gestureCombo.SelectedIndex = Math.Clamp((int)_settings.IndicatorJumpGesture, 0, gestureCombo.Items.Count - 1);
         gestureCombo.SelectedIndexChanged += (_, _) =>
         {
             _settings.IndicatorJumpGesture = (IndicatorJumpGesture)gestureCombo.SelectedIndex;
@@ -430,7 +451,7 @@ public sealed class DebugWindow : Form
             Multiline = true,
             ReadOnly = true,
             ScrollBars = ScrollBars.Vertical,
-            Font = new Font("Consolas", 9f),
+            Font = _monoFont,
             BackColor = Color.FromArgb(24, 24, 28),
             ForeColor = Color.FromArgb(220, 235, 255)
         };
@@ -443,7 +464,7 @@ public sealed class DebugWindow : Form
             ReadOnly = true,
             ScrollBars = ScrollBars.Both,
             WordWrap = false,
-            Font = new Font("Consolas", 8.5f),
+            Font = _logMonoFont,
             BackColor = Color.FromArgb(16, 16, 20),
             ForeColor = Color.FromArgb(195, 225, 195),
             Text = DebugLogger.GetAllLines()
@@ -461,9 +482,27 @@ public sealed class DebugWindow : Form
 
         _refreshTimer = new System.Windows.Forms.Timer { Interval = 200 };
         _refreshTimer.Tick += (_, _) => RefreshTelemetry();
-        _refreshTimer.Start();
+        VisibleChanged += (_, _) =>
+        {
+            if (IsDisposed) return;
+            _refreshTimer.Enabled = Visible;
+            if (Visible) RefreshTelemetry();
+        };
+    }
 
-        RefreshTelemetry();
+    private void UpdateEffectiveVerboseWheel()
+    {
+        bool effective = _userVerboseWheel || _hudCheck.Checked || DebugLogger.IsRecording;
+        _mouseHook.VerboseWheelLog = effective;
+        _syncingUi = true;
+        try
+        {
+            if (_verboseWheelCheck.Checked != effective) _verboseWheelCheck.Checked = effective;
+        }
+        finally
+        {
+            _syncingUi = false;
+        }
     }
 
     private static Button MakeBtn(string text, Action onClick)
@@ -483,13 +522,20 @@ public sealed class DebugWindow : Form
     {
         if (IsDisposed || !Visible) return;
 
-        // Batched UI log drain (zero per-line BeginInvoke flooding -> keeps WH_MOUSE_LL silky crisp!)
+        // Batched UI log drain (trim strictly below 35000 threshold so we never rewrite 100KB every 200ms!)
         string pending = DebugLogger.DrainPendingDebugUiLines();
         if (!string.IsNullOrEmpty(pending))
         {
-            if (_logBox.TextLength > 35000)
+            if (_logBox.TextLength + pending.Length > 35000)
             {
-                _logBox.Text = DebugLogger.GetAllLines();
+                string all = DebugLogger.GetAllLines();
+                const int keepChars = 24000;
+                if (all.Length > keepChars)
+                {
+                    int nl = all.IndexOf('\n', all.Length - keepChars);
+                    all = nl >= 0 ? all[(nl + 1)..] : all[^keepChars..];
+                }
+                _logBox.Text = all;
             }
             else
             {
@@ -503,9 +549,20 @@ public sealed class DebugWindow : Form
         var t = DebugLogger.Telemetry;
         var sb = new StringBuilder();
         double fps = t.AvgFrameMs > 0.01 ? 1000.0 / t.AvgFrameMs : 0;
-        if (_modeCombo.SelectedIndex != (int)_settings.WorkMode)
+        int desiredModeIdx = Math.Clamp((int)_settings.WorkMode, 0, _modeCombo.Items.Count - 1);
+        int desiredHzIdx = _settings.WindowSyncHzLimit switch { 320 => 1, 240 => 2, 165 => 3, 120 => 4, 90 => 5, 60 => 6, _ => 0 };
+        if (_modeCombo.SelectedIndex != desiredModeIdx || _winHzCombo.SelectedIndex != desiredHzIdx)
         {
-            _modeCombo.SelectedIndex = (int)_settings.WorkMode;
+            _syncingUi = true;
+            try
+            {
+                if (_modeCombo.SelectedIndex != desiredModeIdx) _modeCombo.SelectedIndex = desiredModeIdx;
+                if (_winHzCombo.SelectedIndex != desiredHzIdx) _winHzCombo.SelectedIndex = desiredHzIdx;
+            }
+            finally
+            {
+                _syncingUi = false;
+            }
         }
         sb.AppendLine($"GPU: {t.GpuAdapterName} [{t.GpuVendor}] ({t.GpuFeatureLevel}) | VSync={t.TargetVsyncMs:F2}ms | DwmFlush={t.LastDwmFlushMs:F2}ms | Stutters={t.StutterCount}");
         sb.AppendLine($"Work: Icon={t.LastIconWorkMs:F2}ms (GPU={t.LastGpuDrawMs:F2}ms, Quads={t.LastDrawQuads}) | Win={t.LastWinWorkMs:F2}ms (peak={t.PeakWinWorkMs:F2}ms, moved={t.LastWinMovedCount}, offskip={t.LastWinSkippedOffscreen}, same={t.LastWinSkippedUnchanged}) | Slowest={t.LastWinSlowestName}({t.LastWinSlowestMs:F2}ms)");
@@ -516,7 +573,12 @@ public sealed class DebugWindow : Form
         sb.Append(_driver.GetDiagnosticSnapshot());
         sb.Append(_windowDriver.GetDiagnosticSummary());
 
-        _telemetryBox.Text = sb.ToString();
+        string nextTelemetry = sb.ToString();
+        if (!string.Equals(nextTelemetry, _lastTelemetryText, StringComparison.Ordinal) && _telemetryBox.SelectionLength == 0)
+        {
+            _lastTelemetryText = nextTelemetry;
+            _telemetryBox.Text = nextTelemetry;
+        }
         _sparkline.Invalidate();
 
         if (DebugLogger.IsRecording)
@@ -529,18 +591,25 @@ public sealed class DebugWindow : Form
     public void SyncHudCheckbox(bool enabled)
     {
         if (IsDisposed) return;
-        if (_hudCheck.Checked != enabled) _hudCheck.Checked = enabled;
-        if (enabled && !_verboseWheelCheck.Checked) _verboseWheelCheck.Checked = true;
+        _syncingUi = true;
+        try
+        {
+            if (_hudCheck.Checked != enabled) _hudCheck.Checked = enabled;
+        }
+        finally
+        {
+            _syncingUi = false;
+        }
+        UpdateEffectiveVerboseWheel();
     }
 
     private void ToggleLogRecording()
     {
         if (!DebugLogger.IsRecording)
         {
-            // Auto-enable verbose wheel logging while recording so the .md report captures every mouse decision!
-            _verboseWheelCheck.Checked = true;
             _engine.ResetPerfStats();
             DebugLogger.StartRecording();
+            UpdateEffectiveVerboseWheel();
             _recordBtn.BackColor = Color.FromArgb(205, 48, 48);
             _recordBtn.ForeColor = Color.White;
             _recordBtn.Text = "■ 结束录制并保存 (00:00 · 1条)";
@@ -549,6 +618,7 @@ public sealed class DebugWindow : Form
         }
 
         var (clipText, startTime, endTime, lineCount) = DebugLogger.StopRecording();
+        UpdateEffectiveVerboseWheel();
         _recordBtn.BackColor = Color.FromArgb(45, 115, 200);
         _recordBtn.ForeColor = Color.White;
         _recordBtn.Text = "● 开始录制日志";
@@ -718,6 +788,18 @@ public sealed class DebugWindow : Form
         base.OnFormClosing(e);
     }
 
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _uiFont.Dispose();
+            _boldUiFont.Dispose();
+            _monoFont.Dispose();
+            _logMonoFont.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
     /// <summary>
     /// Compact real-time frame-interval & window-move cost sparkline graph (zero-allocation double-buffered GDI+).
     /// Green = on VSync budget, Amber = >1.35x VSync, Red = dropped frame (>2x VSync), Cyan overlay = Mode B window dispatch ms.
@@ -726,6 +808,13 @@ public sealed class DebugWindow : Form
     {
         private readonly float[] _intervals = new float[DebugTelemetry.SparklineSamples];
         private readonly float[] _winWork = new float[DebugTelemetry.SparklineSamples];
+        private readonly Pen _targetPen = new(Color.FromArgb(100, 90, 200, 255), 1f) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash };
+        private readonly SolidBrush _greenBrush = new(Color.FromArgb(200, 62, 205, 130));
+        private readonly SolidBrush _amberBrush = new(Color.FromArgb(220, 245, 185, 65));
+        private readonly SolidBrush _redBrush = new(Color.FromArgb(235, 240, 82, 82));
+        private readonly SolidBrush _cyanBrush = new(Color.FromArgb(215, 70, 210, 255));
+        private readonly SolidBrush _textBrush = new(Color.FromArgb(190, 210, 225, 245));
+        private readonly Font _labelFont = new("Consolas", 8f);
 
         public PerfSparklineControl()
         {
@@ -754,17 +843,9 @@ public sealed class DebugWindow : Form
 
             // Dashed target VSync budget line
             float targetY = h - (float)(targetMs / maxMs) * (h - 6) - 2;
-            using (var pen = new Pen(Color.FromArgb(100, 90, 200, 255), 1f) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash })
-            {
-                g.DrawLine(pen, 0, targetY, w, targetY);
-            }
+            g.DrawLine(_targetPen, 0, targetY, w, targetY);
 
             float barW = w / (float)_intervals.Length;
-            using var greenBrush = new SolidBrush(Color.FromArgb(200, 62, 205, 130));
-            using var amberBrush = new SolidBrush(Color.FromArgb(220, 245, 185, 65));
-            using var redBrush = new SolidBrush(Color.FromArgb(235, 240, 82, 82));
-            using var cyanBrush = new SolidBrush(Color.FromArgb(215, 70, 210, 255));
-
             for (int i = 0; i < _intervals.Length; i++)
             {
                 float ms = _intervals[i];
@@ -773,24 +854,37 @@ public sealed class DebugWindow : Form
                 float norm = Math.Min(1f, ms / maxMs);
                 float bh = Math.Max(1f, norm * (h - 6));
                 float bx = i * barW;
-                var brush = ms > targetMs * 2.0 ? redBrush : (ms > targetMs * 1.35 ? amberBrush : greenBrush);
+                var brush = ms > targetMs * 2.0 ? _redBrush : (ms > targetMs * 1.35 ? _amberBrush : _greenBrush);
                 g.FillRectangle(brush, bx, h - bh - 1, Math.Max(1f, barW - 0.8f), bh);
 
                 float wms = _winWork[i];
                 if (wms > 0.05f)
                 {
                     float wh = Math.Max(1f, Math.Min(1f, wms / maxMs) * (h - 6));
-                    g.FillRectangle(cyanBrush, bx, h - wh - 1, Math.Max(1f, barW - 0.8f), Math.Min(wh, 3f));
+                    g.FillRectangle(_cyanBrush, bx, h - wh - 1, Math.Max(1f, barW - 0.8f), Math.Min(wh, 3f));
                 }
             }
 
-            using var textBrush = new SolidBrush(Color.FromArgb(190, 210, 225, 245));
-            using var font = new Font("Consolas", 8f);
             g.DrawString(
                 $"Frame Interval Sparkline (绿=达标 黄=偏慢 红=掉帧 青线=窗口耗时)  VSync={targetMs:F2}ms  Scale=0..{maxMs:F0}ms  PeakWin={t.PeakWinWorkMs:F2}ms  Stutters={t.StutterCount}",
-                font,
-                textBrush,
+                _labelFont,
+                _textBrush,
                 6, 3);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _targetPen.Dispose();
+                _greenBrush.Dispose();
+                _amberBrush.Dispose();
+                _redBrush.Dispose();
+                _cyanBrush.Dispose();
+                _textBrush.Dispose();
+                _labelFont.Dispose();
+            }
+            base.Dispose(disposing);
         }
     }
 }

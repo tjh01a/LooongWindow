@@ -34,13 +34,34 @@ public static class HotkeyHelper
                     modifiers |= Win32.MOD_WIN;
                     break;
                 default:
-                    if (Enum.TryParse<Keys>(raw, ignoreCase: true, out var key) && key != Keys.None)
+                    if (p.Length == 1)
+                    {
+                        char ch = p[0];
+                        if (ch >= '0' && ch <= '9')
+                        {
+                            vk = (uint)(Keys.D0 + (ch - '0'));
+                            break;
+                        }
+                        if (ch >= 'A' && ch <= 'Z')
+                        {
+                            vk = ch;
+                            break;
+                        }
+                        vk = ch switch
+                        {
+                            '`' => (uint)Keys.Oemtilde,
+                            '-' => (uint)Keys.OemMinus,
+                            '=' => (uint)Keys.Oemplus,
+                            '[' => (uint)Keys.OemOpenBrackets,
+                            ']' => (uint)Keys.OemCloseBrackets,
+                            _ => 0
+                        };
+                        if (vk != 0) break;
+                        return false;
+                    }
+                    if (!int.TryParse(raw, out _) && Enum.TryParse<Keys>(raw, ignoreCase: true, out var key) && key != Keys.None)
                     {
                         vk = (uint)key;
-                    }
-                    else if (p.Length == 1 && char.IsLetterOrDigit(p[0]))
-                    {
-                        vk = p[0];
                     }
                     else
                     {
@@ -54,7 +75,9 @@ public static class HotkeyHelper
         return vk != 0 && modifiers != 0;
     }
 
-    public static string Format(bool ctrl, bool alt, bool shift, Keys key)
+    public static string Format(bool ctrl, bool alt, bool shift, Keys key) => Format(ctrl, alt, shift, false, key);
+
+    public static string Format(bool ctrl, bool alt, bool shift, bool win, Keys key)
     {
         if (key is Keys.None or Keys.ControlKey or Keys.LControlKey or Keys.RControlKey
             or Keys.Menu or Keys.LMenu or Keys.RMenu
@@ -64,12 +87,13 @@ public static class HotkeyHelper
             return string.Empty;
         }
 
-        if (!ctrl && !alt && !shift) return string.Empty;
+        if (!ctrl && !alt && !shift && !win) return string.Empty;
 
-        var parts = new List<string>(4);
+        var parts = new List<string>(5);
         if (ctrl) parts.Add("Ctrl");
         if (alt) parts.Add("Alt");
         if (shift) parts.Add("Shift");
+        if (win) parts.Add("Win");
         parts.Add(FormatKeyName(key));
         return string.Join("+", parts);
     }

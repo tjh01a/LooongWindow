@@ -24,8 +24,8 @@ public enum WorkMode
 
 public enum WindowMoveMode
 {
-    AsyncSWP = 0,  // Async per-window SetWindowPos(SWP_ASYNCWINDOWPOS) — may queue backlog inside Chromium threads
-    DeferSync = 1  // Atomic BeginDeferWindowPos/EndDeferWindowPos on dedicated worker thread — zero backlog, exact same damping & zero inter-window jitter (Recommended)
+    AsyncSWP = 0,  // Async per-window SetWindowPos(SWP_ASYNCWINDOWPOS) — posts messages into target queue; heavy apps (Word/Chromium) can backlog and replay in slow motion
+    DeferSync = 1  // Atomic BeginDeferWindowPos/EndDeferWindowPos on dedicated worker: sync latest-wins (zero backlog) + SWP_NOREDRAW mid-flight (~3-5x cheaper) + final redraw on settle (Default, Recommended)
 }
 
 public enum IndicatorJumpGesture
@@ -37,16 +37,16 @@ public enum IndicatorJumpGesture
 public sealed class AppSettings
 {
     public bool Enabled { get; set; } = true;
-    public WorkMode WorkMode { get; set; } = WorkMode.ModeA_IconsOnly;
+    public WorkMode WorkMode { get; set; } = WorkMode.ModeB_Ultrawide; // default = developer-recommended full-window ultrawide mode
     public WindowMoveMode WindowMoveMode { get; set; } = WindowMoveMode.DeferSync;
     public bool SkipOffscreenWindowsDuringScroll { get; set; } = true;
-    public int WindowSyncHzLimit { get; set; } = 0; // 0 = Smart Auto-Silky (1:1 VSync for <=3 windows, 160Hz integer divisor for 4+); or manual 165 / 120 / 60
-    public int ScreenMultiplier { get; set; } = 3; // 2..10
+    public int WindowSyncHzLimit { get; set; } = 0; // 0 = Auto: windows follow display refresh rate (up to 320Hz on 320Hz panels); 240/320 etc. = exact manual window submit Hz. Icons always render at full display refresh.
+    public int ScreenMultiplier { get; set; } = 4; // 2..10 (default = developer-recommended)
     public BoundaryMode BoundaryMode { get; set; } = BoundaryMode.WrapAround;
     public bool InvertScroll { get; set; } = false;
-    public double StepPixelsPerNotch { get; set; } = 280.0;
-    public double SmoothnessStiffness { get; set; } = 16.5; // Natural spring angular frequency ω (higher = snappier)
-    public double DampingRatio { get; set; } = 0.78;        // ζ: <1.0 gives soft Q-elastic overshoot (0.65..1.0)
+    public double StepPixelsPerNotch { get; set; } = 170.0;  // default = developer-recommended (one wheel notch moves 170px)
+    public double SmoothnessStiffness { get; set; } = 10.5; // Natural spring angular frequency ω (higher = snappier; default = developer-recommended)
+    public double DampingRatio { get; set; } = 1.08;        // ζ: ~1.0 slight-critically damped glide (default = developer-recommended)
     public ScrollModifierKey GlobalModifierKey { get; set; } = ScrollModifierKey.Alt;
 
     // Stage 3: Bottom spirit-level indicator, taskbar-edge hotzone & smart auto-sleep
@@ -59,48 +59,58 @@ public sealed class AppSettings
     // Stage 4: Global mode-switch hotkey (empty by default per spec)
     public string ModeSwitchHotkey { get; set; } = string.Empty;
 
-    // Stage 4: Full bottom indicator customization (color, size, length, optical glow)
-    public string IndicatorColorHex { get; set; } = "#66CCFF";
-    public string IndicatorCenterColorHex { get; set; } = "#EEF9FF";
-    public double IndicatorBeamWidthPercent { get; set; } = 4.0;   // 2.0..22.0 (% of track width)
-    public int IndicatorGlowHeightDp { get; set; } = 76;           // 28..140 logical px
-    public int IndicatorBottomLiftDp { get; set; } = 4;            // 0..24 logical px above taskbar
+    // UI language: "zh" (Chinese, default) or "en" (English)
+    public string UiLanguage { get; set; } = "zh";
+
+    // Desktop canvas icon size override in physical px (0 = follow native Explorer size)
+    public int DesktopIconSizePx { get; set; } = 0;
+
+    // Stage 4: Full bottom indicator customization — defaults = developer-recommended look
+    public string IndicatorColorHex { get; set; } = "#FB7185";
+    public string IndicatorCenterColorHex { get; set; } = "#FFF1F2";
+    public double IndicatorBeamWidthPercent { get; set; } = 3.0;   // 2.0..22.0 (% of track width)
+    public int IndicatorGlowHeightDp { get; set; } = 140;          // 28..140 logical px
+    public int IndicatorBottomLiftDp { get; set; } = 0;            // 0..24 logical px above taskbar
     public double IndicatorSideMarginPercent { get; set; } = 0.0;  // 0..30 (% per side)
-    public double IndicatorIntensity { get; set; } = 1.0;          // 0.35..1.85
-    public double IndicatorSoftness { get; set; } = 1.0;           // 0.45..2.0
-    public double IndicatorGrainAmount { get; set; } = 0.095;      // 0.0..0.25
+    public double IndicatorIntensity { get; set; } = 1.85;         // 0.35..1.85
+    public double IndicatorSoftness { get; set; } = 0.72;          // 0.45..2.0
+    public double IndicatorGrainAmount { get; set; } = 0.12;       // 0.0..0.25
     public bool IndicatorShowHairline { get; set; } = true;
     public bool IndicatorShowCenterNotch { get; set; } = true;
     public bool IndicatorEnableHoverReveal { get; set; } = true;
 
-    public static string DataDirectory =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LooongWindow");
+    // Screen-edge frosted glass + glow — defaults = developer-recommended look (even cyan-blue vertical light column)
+    public bool EnableEdgeEffect { get; set; } = true;
+    public string EdgeGlowColorHex { get; set; } = "#66CCFF";     // empty = follow bottom indicator color
+    public int EdgeGlowWidthDp { get; set; } = 105;               // 80..320 logical px
+    public double EdgeGlowStrength { get; set; } = 0.8;           // 0.2..2.0 beam strength scale
+    public double EdgeGlowBlurStrength { get; set; } = 1.7;       // 0.45..2.0 spotlight softness (shares bottom optics)
+    public double EdgeGlowBeamWidthPercent { get; set; } = 1.5;   // 1.5..20 % of edge length = spotlight width
+    public bool EdgeGlowSpotFollowsLoop { get; set; } = false;    // false = spotlight stays fixed at vertical centre
+    public bool EdgeGlowUniformVertical { get; set; } = true;     // true = even light column along the whole edge (no spotlight)
+    public int EdgeGlowFadeInMs { get; set; } = 150;              // 100..2000 attack after a wheel notch
+    public int EdgeGlowHoldMs { get; set; } = 120;                // 0..2500 stay lit after scrolling settles before fading
+    public int EdgeGlowFadeOutMs { get; set; } = 350;             // 200..3000 release
+    public double EdgeGlowGlassAlpha { get; set; } = 0.30;        // legacy (system-acrylic era), kept for old settings files
 
-    private static string LegacyDataDirectory =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WideWindow");
+    public static string DataDirectory =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LooongWindow-UltraSmooth");
 
     private static string SettingsPath => Path.Combine(DataDirectory, "settings.json");
 
-    private static void MigrateLegacyDataIfNeeded()
+    public static void MigrateLegacyDataIfNeeded()
     {
-        try
-        {
-            if (Directory.Exists(DataDirectory) || !Directory.Exists(LegacyDataDirectory)) return;
-            Directory.CreateDirectory(DataDirectory);
-            foreach (var name in new[] { "settings.json", "virtual_layout.json", "original_layout_backup.json" })
-            {
-                string src = Path.Combine(LegacyDataDirectory, name);
-                string dst = Path.Combine(DataDirectory, name);
-                if (File.Exists(src) && !File.Exists(dst)) File.Copy(src, dst, overwrite: false);
-            }
-        }
-        catch { }
+        // Isolated data directory: never import or mutate other editions' layout/settings files.
     }
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true
     };
+
+    private static readonly object SaveLock = new();
+    private static System.Threading.Timer? _saveTimer;
+    private static AppSettings? _pendingSaveInstance;
 
     public static AppSettings Load()
     {
@@ -124,22 +134,60 @@ public sealed class AppSettings
         }
 
         var defaults = new AppSettings();
-        defaults.Save();
+        defaults.SaveImmediate();
         return defaults;
     }
 
+    /// <summary>
+    /// Debounced (400ms) off-thread atomic save: safe to call from Slider.ValueChanged without disk storms.
+    /// </summary>
     public void Save()
     {
+        lock (SaveLock)
+        {
+            _pendingSaveInstance = this;
+            _saveTimer ??= new System.Threading.Timer(_ => FlushPendingSave(), null, Timeout.Infinite, Timeout.Infinite);
+            try { _saveTimer.Change(400, Timeout.Infinite); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    public static void FlushPendingSave()
+    {
+        AppSettings? inst;
+        lock (SaveLock)
+        {
+            inst = _pendingSaveInstance;
+            _pendingSaveInstance = null;
+            try { _saveTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch (ObjectDisposedException) { }
+        }
+        inst?.SaveImmediate();
+    }
+
+    /// <summary>
+    /// Immediate atomic write (.tmp -> File.Move) so power loss / hard kill never leaves half-written settings.json.
+    /// </summary>
+    public void SaveImmediate()
+    {
+        string? tmp = null;
         try
         {
-            Clamp();
-            Directory.CreateDirectory(DataDirectory);
-            var json = JsonSerializer.Serialize(this, JsonOptions);
-            File.WriteAllText(SettingsPath, json);
+            lock (SaveLock)
+            {
+                Clamp();
+                Directory.CreateDirectory(DataDirectory);
+                string json = JsonSerializer.Serialize(this, JsonOptions);
+                tmp = SettingsPath + $".{Environment.ProcessId}.tmp";
+                File.WriteAllText(tmp, json);
+                File.Move(tmp, SettingsPath, overwrite: true);
+                tmp = null;
+            }
         }
         catch
         {
-            // Ignore transient IO failures
+            if (tmp != null)
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
         }
     }
 
@@ -149,7 +197,7 @@ public sealed class AppSettings
         StepPixelsPerNotch = Math.Clamp(StepPixelsPerNotch, 40.0, 1200.0);
         SmoothnessStiffness = Math.Clamp(SmoothnessStiffness, 6.0, 36.0);
         DampingRatio = Math.Clamp(DampingRatio, 0.45, 1.25);
-        WindowSyncHzLimit = WindowSyncHzLimit switch { 60 => 60, 120 => 120, 165 => 165, _ => 0 };
+        WindowSyncHzLimit = WindowSyncHzLimit switch { 60 => 60, 90 => 90, 120 => 120, 165 => 165, 240 => 240, 320 => 320, _ => 0 };
         IndicatorFadeDelayMs = Math.Clamp(IndicatorFadeDelayMs, 600, 3500);
         BottomHotzoneLogicalPx = Math.Clamp(BottomHotzoneLogicalPx, 4, 16);
         IndicatorBeamWidthPercent = Math.Clamp(IndicatorBeamWidthPercent, 2.0, 22.0);
@@ -159,8 +207,18 @@ public sealed class AppSettings
         IndicatorIntensity = Math.Clamp(IndicatorIntensity, 0.35, 1.85);
         IndicatorSoftness = Math.Clamp(IndicatorSoftness, 0.45, 2.0);
         IndicatorGrainAmount = Math.Clamp(IndicatorGrainAmount, 0.0, 0.25);
-        if (string.IsNullOrWhiteSpace(IndicatorColorHex)) IndicatorColorHex = "#66CCFF";
-        if (string.IsNullOrWhiteSpace(IndicatorCenterColorHex)) IndicatorCenterColorHex = "#EEF9FF";
+        if (string.IsNullOrWhiteSpace(IndicatorColorHex)) IndicatorColorHex = "#FB7185";
+        if (string.IsNullOrWhiteSpace(IndicatorCenterColorHex)) IndicatorCenterColorHex = "#FFF1F2";
+        EdgeGlowWidthDp = Math.Clamp(EdgeGlowWidthDp, 80, 320);
+        EdgeGlowStrength = Math.Clamp(EdgeGlowStrength, 0.2, 2.0);
+        EdgeGlowBlurStrength = Math.Clamp(EdgeGlowBlurStrength, 0.45, 2.0);
+        EdgeGlowBeamWidthPercent = Math.Clamp(EdgeGlowBeamWidthPercent, 1.5, 20.0);
+        EdgeGlowFadeInMs = Math.Clamp(EdgeGlowFadeInMs, 100, 2000);
+        EdgeGlowHoldMs = Math.Clamp(EdgeGlowHoldMs, 0, 2500);
+        EdgeGlowFadeOutMs = Math.Clamp(EdgeGlowFadeOutMs, 200, 3000);
+        EdgeGlowGlassAlpha = Math.Clamp(EdgeGlowGlassAlpha, 0.15, 0.9);
+        EdgeGlowColorHex ??= string.Empty;
         ModeSwitchHotkey ??= string.Empty;
+        UiLanguage = string.Equals(UiLanguage, "en", StringComparison.OrdinalIgnoreCase) ? "en" : "zh";
     }
 }

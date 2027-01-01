@@ -7,7 +7,7 @@ public static class AutoStartHelper
 {
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string ValueName = "LooongWindow";
-    private const string LegacyValueName = "WideWindow";
+    private const string LegacyValueName = "LooongWindowUltraSmooth";
 
     public static bool IsEnabled()
     {
@@ -15,7 +15,9 @@ public static class AutoStartHelper
         {
             using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
             var val = key?.GetValue(ValueName) as string;
-            return !string.IsNullOrWhiteSpace(val);
+            if (string.IsNullOrWhiteSpace(val)) return false;
+            string? exe = Environment.ProcessPath;
+            return string.IsNullOrEmpty(exe) || val.Contains(exe, StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
@@ -31,18 +33,17 @@ public static class AutoStartHelper
                 ?? Registry.CurrentUser.CreateSubKey(RunKeyPath, writable: true);
             if (key == null) return false;
 
-            // Always clean legacy WideWindow entry to avoid duplicate startup
-            key.DeleteValue(LegacyValueName, throwOnMissingValue: false);
-
             if (enabled)
             {
                 string? exe = Environment.ProcessPath;
                 if (string.IsNullOrEmpty(exe)) return false;
                 key.SetValue(ValueName, $"\"{exe}\" --autostart");
+                key.DeleteValue(LegacyValueName, throwOnMissingValue: false);
             }
             else
             {
                 key.DeleteValue(ValueName, throwOnMissingValue: false);
+                key.DeleteValue(LegacyValueName, throwOnMissingValue: false);
             }
             DebugLogger.Log("AutoStart", $"Set autostart = {enabled}");
             return true;

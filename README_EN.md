@@ -1,48 +1,136 @@
 <p align="center">
-  <img src="assets/logo.png" width="120" alt="LooongWindow Logo" />
+  <img src="assets/logo.png" alt="LooongWindow Logo" width="128" />
 </p>
 
 <h1 align="center">LooongWindow</h1>
 
 <p align="center">
-  A native-grade ultrawide virtual desktop viewport for single-monitor Windows 11 users.<br/>
-  Smoothly pan across a 360° wrap-around ultrawide desktop with just your mouse wheel.
+  <strong>Native-grade ultrawide virtual desktop viewport for Windows 11</strong><br/>
+  Turn a single monitor into a silky-smooth 360° wrap-around ultrawide workspace with your mouse wheel
 </p>
 
 <p align="center">
-  <a href="README.md">简体中文文档</a> ·
-  <a href="https://github.com/tjh01a/LooongWindow/releases">Releases</a> ·
-  <a href="https://github.com/tjh01a/LooongWindow/issues">Issues</a>
+  <strong>English</strong> · <a href="./README.md">简体中文</a>
+</p>
+
+<p align="center">
+  <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?logo=windows11&logoColor=white" />
+  <img alt="Runtime" src="https://img.shields.io/badge/.NET-8.0-512BD4?logo=dotnet&logoColor=white" />
+  <img alt="Graphics" src="https://img.shields.io/badge/Renderer-D3D11%20%2B%20DirectComposition-76B900" />
+  <img alt="License" src="https://img.shields.io/badge/License-MIT-green" />
 </p>
 
 ---
 
-## Highlights
+## Screenshots
 
-- **100% Native Visual Fidelity**: Renders genuine Windows 11 desktop pixel sprites on a Direct3D 11 + DirectComposition **Texture Atlas** (zero fake icons, zero blur).
-- **Zero-Injection Safe Reading**: Uses official `IFolderView` Shell COM APIs instead of keeping `OpenProcess`/`VirtualAllocEx` handles open inside `explorer.exe`.
-- **Two Core Modes**:
-  - **Mode A (Icons Only)**: Smoothly scroll desktop icons horizontally while leaving open windows anchored.
-  - **Mode B (Virtual Ultrawide)**: Pan desktop icons and normal app windows together across a virtual ultrawide desk via a dedicated worker thread + atomic `BeginDeferWindowPos`.
-- **Refresh-Rate-Invariant Physics**: Silky spring damping engine built for 60Hz–360Hz+ monitors with 8 spring presets and full customization.
-- **Under-Glass Flashlight Indicator**: Hidden at rest, fades in on taskbar-edge hover or scrolling, with customizable color, glow height, beam width, frosted grain, and click/double-click jump navigation.
-- **Smart Auto-Sleep & Zero Game Interference**: Suspends timers and hooks while primary-monitor apps are maximized or fullscreen. Uses foreground-PID-scoped WinEvent hooks to avoid global IPC storms from high-polling-rate gaming mice.
-- **100% Safe Recovery**: Restores native desktop & pulls off-screen windows back on mode switch, exit, or crash (backed by a named-event companion watchdog).
+> Placeholder: real screenshots and GIFs will be added here soon.
 
-## Downloads
+| Ultrawide Desktop Scrolling | Bottom Level Indicator & Edge Glow | Settings Panel |
+| :---: | :---: | :---: |
+| `<!-- Insert screenshot: assets/demo-desktop.png -->` | `<!-- Insert screenshot: assets/demo-indicator.png -->` | `<!-- Insert screenshot: assets/demo-settings.png -->` |
 
-Visit the [Releases page](https://github.com/tjh01a/LooongWindow/releases):
-- **`LooongWindow-v1.0.0-win-x64.exe`**: Standalone single-file executable (zero dependencies).
-- **`LooongWindow-v1.0.0-win-x64-portable.zip`**: Lightweight portable archive (requires .NET 8 Desktop Runtime).
+---
+
+## Key Features
+
+- **Zero-injection native icon canvas**: Uses only official Shell COM (`IFolderView` / `IFolderView2`) and `PrintWindow` to capture real desktop pixels — **no** `OpenProcess` / `VirtualAllocEx` memory injection. Exiting or pausing restores your untouched native desktop instantly.
+- **High-refresh VBlank-synced rendering (up to 320Hz)**: Hardware-accelerated `D3D11 + DirectComposition` transparent canvas with a unified spring-damper engine and C¹-continuous landing deceleration to eliminate post-scroll stutter.
+- **Two work modes**:
+  - **Mode A (Icons Only)**: Scrolls desktop icons across an ultrawide canvas while leaving app windows fixed.
+  - **Mode B (Ultrawide, default)**: Moves desktop icons and normal app windows together using atomic `BeginDeferWindowPos` updates with adaptive refresh-rate throttling.
+- **360° WrapAround / Bounded space**: Configurable `2× – 10×` monitor-width virtual workspace.
+- **Everyday desktop workflows built in**:
+  - Drag-and-drop sorting, marquee selection, edge-scroll dragging across screens, native OLE drag-out to external apps, and drag-in onto desktop/folders/Recycle Bin.
+  - Native `IContextMenu3` context menus, with working **View (Large / Medium / Small icons)**, **Sort by (Name / Size / Item type / Date modified)**, and **Refresh (F5)** injected at the top of the background menu.
+  - Full keyboard shortcuts: `Ctrl+C` / `Ctrl+X` / `Ctrl+V`, `Ctrl+A`, `Delete` / `Shift+Delete`, `F2` inline rename, `Alt+Enter` properties, `F5` refresh, `Arrow` / `Home` / `End` grid navigation, **type-ahead prefix search**, and `Ctrl+Wheel` icon zoom.
+  - Newly added/renamed icons automatically draw the native Windows shortcut overlay badge, system icon title font (`SPI_GETICONTITLELOGFONT`), and a 5×5 Gaussian drop shadow.
+- **Bottom spirit-level indicator & edge frosted glow**:
+  - Shows your live viewport position at the bottom edge with double/single-click jump and return-to-origin.
+  - Subtle side glow during scrolling with customizable color, width, intensity, and attack/release timings.
+- **Smart auto-sleep & multi-monitor / DPI support**:
+  - Automatically sleeps for fullscreen games, videos, or maximized windows.
+  - Full `PerMonitorV2` DPI awareness, multi-monitor coordinates, and any taskbar edge (bottom/top/left/right/auto-hide).
+- **Watchdog crash recovery**: Automatically restores desktop visibility and windows on unexpected termination.
+
+---
+
+## Quick Start
+
+### Requirements
+- Windows 10 19041+ / Windows 11 (x64)
+- Download `LooongWindow-v1.0.0-win-x64.zip`, extract, and run `LooongWindow.exe` (portable build requires [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)).
+
+### Controls
+| Action | Description |
+| --- | --- |
+| **Mouse wheel on empty desktop** | Smoothly scroll the ultrawide workspace horizontally |
+| **`Alt` + Wheel anywhere** | Global horizontal scroll (configurable to `Ctrl` / `Shift` / Off) |
+| **`Ctrl` + Wheel** | Zoom desktop icon size live |
+| **Double-click bottom indicator** | Glide-jump to position / double-click center to return to origin |
+| **Right-click tray icon** | Open Settings, Pause/Resume, Return to Origin, Exit |
+
+### Keyboard Shortcuts
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut / Paste (lands in the current viewport) |
+| `Ctrl+A` | Select all icons |
+| `Delete` / `Shift+Delete` | Move to Recycle Bin / Permanently delete |
+| `F2` | Inline rename |
+| `Alt+Enter` | Open properties |
+| `F5` | Refresh desktop & Recycle Bin state |
+| `Arrow` keys / `Home` / `End` | 2D grid navigation with auto-scroll |
+| Type characters | Jump by filename prefix (press again to cycle matches) |
+| `Esc` | Clear selection / cancel drag |
+
+---
 
 ## Build from Source
 
+Requires [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0):
+
 ```powershell
-git clone https://github.com/tjh01a/LooongWindow.git
-cd LooongWindow
+# Build Release
 dotnet build WideWindow.sln -c Release
+
+# Publish portable (framework-dependent)
+dotnet publish WideWindow.App/WideWindow.App.csproj -c Release -r win-x64 --self-contained false -p:DebugType=none -p:DebugSymbols=false -o publish/portable
+
+# Publish standalone single-file
+dotnet publish WideWindow.App/WideWindow.App.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=none -p:DebugSymbols=false -o publish/single
 ```
+
+---
+
+## Project Structure
+
+```text
+LooongWindow/
+├── WideWindow.sln
+├── WideWindow.App/
+│   ├── Core/          # Settings, hotkeys, localization, persistence, spring engine, frame conductor, watchdog
+│   ├── Desktop/       # D3D11+DComp renderer, icon driver, desktop window finder
+│   ├── Shell/         # Zero-injection Shell COM service (IFolderView / IContextMenu3 / thumbnails & shadows)
+│   ├── Windows/       # Mode B window scrolling driver (BeginDeferWindowPos)
+│   ├── Input/         # Low-level mouse hook & smart auto-sleep detector
+│   ├── Indicator/     # Bottom spirit-level indicator & side edge glow
+│   ├── Settings/      # WPF Fluent settings window (ZH / EN)
+│   ├── Tray/          # System tray & icon factory
+│   ├── Diagnostics/   # Logger, HUD & debug window
+│   └── Interop/       # Win32 P/Invoke definitions
+└── assets/            # Logo & future screenshots
+```
+
+---
+
+## Privacy & Security
+
+- Runs 100% locally — **no telemetry, no network calls, no ads**.
+- **Zero cross-process injection**: never reads or modifies `explorer.exe` memory.
+- Settings and layouts are stored strictly under your local `%LOCALAPPDATA%` folder.
+
+---
 
 ## License
 
-MIT License — © 2026 [tjh01a](https://github.com/tjh01a).
+Licensed under the [MIT License](./LICENSE).

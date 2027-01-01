@@ -21,21 +21,26 @@ public sealed class LevelIndicatorWindow : IDisposable
     private const double FadeOutDurationSec = 0.28;
     private const int HoverDwellMs = 45;
     private const int FixedCanvasHeightLogicalPx = 172; // Fixed max height (140 glow + 24 lift + 8 pad) -> zero HWND move/resize jump!
-    private const int InteractiveBandLogicalPx = 30;  // Only bottom 30px accepts click/double-click jumps (never blocks desktop above)
     private const float CenterSnapNormThreshold = 0.025f;
+    private const uint WmAppSyncClickThrough = Win32.WM_APP + 51;
 
     private sealed class IndicatorHostWindow : NativeWindow, IDisposable
     {
-        private readonly Func<int> _interactiveBandTopScreenProvider;
+        private readonly Func<(int Left, int Top, int Right, int Bottom)> _interactiveRectProvider;
+        private readonly Action _onSyncClickThrough;
 
         public event Action<int>? LeftClick;
         public event Action<int>? LeftDoubleClick;
         public event Action<int>? MouseWheel;
         public event Action<int>? MouseMoveX;
 
-        public IndicatorHostWindow(int x, int y, int w, int h, Func<int> interactiveBandTopScreenProvider)
+        public IndicatorHostWindow(
+            int x, int y, int w, int h,
+            Func<(int Left, int Top, int Right, int Bottom)> interactiveRectProvider,
+            Action onSyncClickThrough)
         {
-            _interactiveBandTopScreenProvider = interactiveBandTopScreenProvider;
+            _interactiveRectProvider = interactiveRectProvider;
+            _onSyncClickThrough = onSyncClickThrough;
             var cp = new CreateParams
             {
                 Caption = "LooongWindow.LevelIndicator",
@@ -59,12 +64,16 @@ public sealed class LevelIndicatorWindow : IDisposable
         {
             switch ((uint)m.Msg)
             {
+                case WmAppSyncClickThrough:
+                    _onSyncClickThrough();
+                    return;
                 case Win32.WM_NCHITTEST:
                     {
-                        // Upper upward-glow canvas (~180px) MUST remain 100% click-through ALWAYS!
-                        // Only the bottom ~30dp strip directly above the taskbar accepts clicks/wheel!
+                        // Upper upward-glow canvas (~180px), side margins, and auto-hide taskbar bottom 3px MUST stay click-through.
+                        int screenX = unchecked((short)(m.LParam.ToInt64() & 0xFFFF));
                         int screenY = unchecked((short)((m.LParam.ToInt64() >> 16) & 0xFFFF));
-                        if (screenY < _interactiveBandTopScreenProvider())
+                        var r = _interactiveRectProvider();
+                        if (screenX < r.Left || screenX > r.Right || screenY < r.Top || screenY > r.Bottom)
                         {
                             m.Result = (IntPtr)Win32.HTTRANSPARENT;
                             return;
@@ -74,12 +83,15 @@ public sealed class LevelIndicatorWindow : IDisposable
                     }
                 case Win32.WM_SETCURSOR:
                     {
-                        IntPtr hand = Win32.LoadCursor(IntPtr.Zero, (IntPtr)32649); // IDC_HAND
-                        if (hand != IntPtr.Zero)
+                        if ((m.LParam.ToInt64() & 0xFFFF) == Win32.HTCLIENT)
                         {
-                            Win32.SetCursor(hand);
-                            m.Result = (IntPtr)1;
-                            return;
+                            IntPtr hand = Win32.LoadCursor(IntPtr.Zero, (IntPtr)32649); // IDC_HAND
+                            if (hand != IntPtr.Zero)
+                            {
+                                Win32.SetCursor(hand);
+                                m.Result = (IntPtr)1;
+                                return;
+                            }
                         }
                         break;
                     }
@@ -125,15 +137,15 @@ public sealed class LevelIndicatorWindow : IDisposable
 
     private readonly IndicatorHostWindow _host;
     private readonly LevelIndicatorRenderer _renderer;
-    private readonly SynchronizationContext? _uiSyncContext;
     private readonly AutoResetEvent _animWake = new(false);
     private readonly Thread _animThread;
     private readonly System.Threading.Timer _hoverTimer;
 
     private volatile IndicatorGeometry _geo;
-    private volatile bool _isTransparent = true;
+    private int _desiredTransparent = 1;
     private volatile bool _isWindowShown;
     private volatile bool _pointerOnTrack;
+    private int _hoverPolling;
     private float _hoverU = 0.5f;
     private long _hoverEnterTick;
     private long _lastActivityTick;
@@ -145,9 +157,16 @@ public sealed class LevelIndicatorWindow : IDisposable
     private double _currentViewportX;
     private volatile bool _disposed;
 
+    // Last rendered frame signature for skipping identical static frames (0 GPU work while hovering still).
+    private bool _hasLastFrame;
+    private float _lastOp, _lastBeadU, _lastCenterGlow, _lastHoverBoost, _lastHoverU;
+    private bool _lastWrap;
+    private IndicatorVisualStyle _lastStyle;
+    private IndicatorGeometry? _lastGeo;
+
     public IntPtr Handle => _host.Handle;
-    public bool IsVisibleForDebug => _opacity > 0.02f;
-    public float CurrentOpacity => _opacity;
+    public bool IsVisibleForDebug => Volatile.Read(ref _opacity) > 0.02f;
+    public float CurrentOpacity => Volatile.Read(ref _opacity);
     public bool IsPointerOnTrack => _pointerOnTrack;
 
     public LevelIndicatorWindow(
@@ -165,19 +184,14 @@ public sealed class LevelIndicatorWindow : IDisposable
         _onWheelImpulse = onWheelImpulse;
         _onJumpToViewport = onJumpToViewport;
 
-        _uiSyncContext = SynchronizationContext.Current;
         _geo = ComputeGeometrySnapshot();
         _host = new IndicatorHostWindow(
             _geo.WinLeft,
             _geo.WinTop,
             _geo.WinWidth,
             _geo.WinHeight,
-            interactiveBandTopScreenProvider: () =>
-            {
-                var h = _handlesProvider();
-                var g = _geo;
-                return h.WorkBottom - (int)Math.Round(InteractiveBandLogicalPx * g.DpiScale);
-            });
+            interactiveRectProvider: GetInteractiveTrackScreenRect,
+            onSyncClickThrough: ApplyDesiredClickThroughOnHostThread);
         _renderer = new LevelIndicatorRenderer(_host.Handle, _geo.WinWidth, _geo.WinHeight);
 
         _host.LeftClick += OnLeftClick;
@@ -214,18 +228,32 @@ public sealed class LevelIndicatorWindow : IDisposable
         if (_disposed) return;
         var prev = _geo;
         var next = ComputeGeometrySnapshot();
-        _geo = next;
 
         if (_host.Handle != IntPtr.Zero &&
             (prev.WinLeft != next.WinLeft || prev.WinTop != next.WinTop || prev.WinWidth != next.WinWidth || prev.WinHeight != next.WinHeight))
         {
             Win32.SetWindowPos(_host.Handle, Win32.HWND_TOP, next.WinLeft, next.WinTop, next.WinWidth, next.WinHeight,
-                Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE);
+                Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE | Win32.SWP_ASYNCWINDOWPOS);
             _renderer.Resize(next.WinWidth, next.WinHeight);
         }
 
+        _geo = next;
+        Interlocked.Exchange(ref _visualDirty, 1);
         UpdateHoverTimerState();
         WakeAnimator();
+    }
+
+    private (int Left, int Top, int Right, int Bottom) GetInteractiveTrackScreenRect()
+    {
+        var h = _handlesProvider();
+        var g = _geo;
+        int left = g.WinLeft + (int)g.TrackLeftPx;
+        int right = g.WinLeft + (int)(g.TrackLeftPx + g.TrackWidthPx);
+        int bandPx = Math.Max(4, (int)Math.Round(Math.Clamp(_settings.BottomHotzoneLogicalPx, 4, 16) * g.DpiScale));
+        // Reserve bottom 3px when taskbar auto-hides on bottom edge so Windows taskbar reveal is never blocked.
+        int bottom = (h.IsTaskbarAutoHide && h.TaskbarEdge == Win32.ABE_BOTTOM) ? (h.WorkBottom - 3) : h.WorkBottom;
+        int top = bottom - bandPx;
+        return (left, top, right, bottom);
     }
 
     private void UpdateHoverTimerState()
@@ -242,8 +270,9 @@ public sealed class LevelIndicatorWindow : IDisposable
     public void NotifyViewportChanged(double viewportX)
     {
         Volatile.Write(ref _currentViewportX, viewportX);
-        if (_opacity > 0.001f || _targetOpacity > 0.001f)
+        if (Volatile.Read(ref _opacity) > 0.001f || Volatile.Read(ref _targetOpacity) > 0.001f)
         {
+            Interlocked.Exchange(ref _visualDirty, 1);
             WakeAnimator();
         }
     }
@@ -263,8 +292,11 @@ public sealed class LevelIndicatorWindow : IDisposable
         Volatile.Write(ref _previewUntilTick, Environment.TickCount64 + durationMs);
         Volatile.Write(ref _lastActivityTick, Environment.TickCount64);
         Volatile.Write(ref _targetOpacity, 1f);
+        Interlocked.Exchange(ref _visualDirty, 1);
         WakeAnimator();
     }
+
+    private int _visualDirty = 1;
 
     public void HandleSleepStateChanged(bool isSleeping)
     {
@@ -291,11 +323,11 @@ public sealed class LevelIndicatorWindow : IDisposable
 
         int glowHeightDp = Math.Clamp(_settings.IndicatorGlowHeightDp, 28, 140);
         int bottomLiftDp = Math.Clamp(_settings.IndicatorBottomLiftDp, 0, 24);
-        int winH = (int)Math.Round(FixedCanvasHeightLogicalPx * dpiScale);
+        int winH = Math.Min((int)Math.Round(FixedCanvasHeightLogicalPx * dpiScale), Math.Max(48, h.WorkHeight));
         int winW = Math.Max(320, h.WorkWidth);
 
         int winLeft = h.WorkLeft;
-        int winTop = Math.Max(h.MonitorTop, h.WorkBottom - winH);
+        int winTop = Math.Max(h.WorkTop, h.WorkBottom - winH);
 
         float marginPx = (float)(winW * (Math.Clamp(_settings.IndicatorSideMarginPercent, 0.0, 30.0) / 100.0));
         float trackLeftPx = marginPx;
@@ -317,8 +349,8 @@ public sealed class LevelIndicatorWindow : IDisposable
     private IndicatorVisualStyle BuildCurrentStyle()
     {
         return new IndicatorVisualStyle(
-            BeamColor: ParseHexColor(_settings.IndicatorColorHex, new Vector3(0.40f, 0.80f, 1.00f)),
-            CenterColor: ParseHexColor(_settings.IndicatorCenterColorHex, new Vector3(0.93f, 0.98f, 1.00f)),
+            BeamColor: LevelIndicatorRenderer.ParseHexColor(_settings.IndicatorColorHex, new Vector3(0.40f, 0.80f, 1.00f)),
+            CenterColor: LevelIndicatorRenderer.ParseHexColor(_settings.IndicatorCenterColorHex, new Vector3(0.93f, 0.98f, 1.00f)),
             BeamWidthNorm: (float)(Math.Clamp(_settings.IndicatorBeamWidthPercent, 2.0, 22.0) / 100.0),
             Intensity: (float)Math.Clamp(_settings.IndicatorIntensity, 0.35, 1.85),
             Softness: (float)Math.Clamp(_settings.IndicatorSoftness, 0.45, 2.0),
@@ -328,105 +360,109 @@ public sealed class LevelIndicatorWindow : IDisposable
             EnableHoverReveal: _settings.IndicatorEnableHoverReveal);
     }
 
-    private static Vector3 ParseHexColor(string? hex, Vector3 fallback)
-    {
-        if (string.IsNullOrWhiteSpace(hex)) return fallback;
-        string s = hex.Trim().TrimStart('#');
-        if (s.Length == 6 &&
-            int.TryParse(s[..2], System.Globalization.NumberStyles.HexNumber, null, out int r) &&
-            int.TryParse(s[2..4], System.Globalization.NumberStyles.HexNumber, null, out int g) &&
-            int.TryParse(s[4..6], System.Globalization.NumberStyles.HexNumber, null, out int b))
-        {
-            return new Vector3(r / 255f, g / 255f, b / 255f);
-        }
-        return fallback;
-    }
-
     private void OnHoverPoll(object? _)
     {
-        if (_disposed) return;
-
-        if (!_settings.Enabled || !_settings.EnableBottomIndicator || _sleepDetector.IsSleeping || IsSystemShellFlyoutForeground())
+        if (_disposed || Interlocked.CompareExchange(ref _hoverPolling, 1, 0) != 0) return;
+        try
         {
-            _pointerOnTrack = false;
-            _hoverEnterTick = 0;
-            if (_targetOpacity > 0f)
+            if (!_settings.Enabled || !_settings.EnableBottomIndicator || _sleepDetector.IsSleeping || IsSystemShellFlyoutForeground())
             {
-                Volatile.Write(ref _targetOpacity, 0f);
-                WakeAnimator();
-            }
-            SetClickThrough(true);
-            return;
-        }
-
-        long now = Environment.TickCount64;
-        var h = _handlesProvider();
-        var g = _geo;
-        bool inHotzone = false;
-        bool inTrackHit = false;
-
-        if (Win32.GetCursorPos(out var pt))
-        {
-            int hotzonePx = Math.Max(4, (int)Math.Round(_settings.BottomHotzoneLogicalPx * g.DpiScale));
-            bool inY = (h.IsTaskbarAutoHide && h.TaskbarEdge == Win32.ABE_BOTTOM)
-                ? (pt.Y >= h.WorkBottom - hotzonePx - 6 && pt.Y <= h.WorkBottom - 3)
-                : (pt.Y >= h.WorkBottom - hotzonePx && pt.Y <= h.WorkBottom + 2);
-            if (pt.X >= h.WorkLeft && pt.X <= h.WorkRight && inY)
-            {
-                inHotzone = true;
-            }
-
-            // Full-width interactive lower band (only bottom ~30px logical, strictly above WorkBottom!)
-            if (_opacity > 0.25f)
-            {
-                int trackLeftScreen = g.WinLeft + (int)g.TrackLeftPx;
-                int trackRightScreen = g.WinLeft + (int)(g.TrackLeftPx + g.TrackWidthPx);
-                int trackTopScreen = h.WorkBottom - (int)Math.Round(InteractiveBandLogicalPx * g.DpiScale);
-                int trackBottomScreen = h.WorkBottom;
-
-                if (pt.X >= trackLeftScreen && pt.X <= trackRightScreen &&
-                    pt.Y >= trackTopScreen && pt.Y <= trackBottomScreen)
+                _pointerOnTrack = false;
+                Volatile.Write(ref _hoverEnterTick, 0);
+                if (Volatile.Read(ref _targetOpacity) > 0f)
                 {
-                    inTrackHit = true;
-                    float hu = Math.Clamp((pt.X - trackLeftScreen) / Math.Max(1f, trackRightScreen - trackLeftScreen), 0f, 1f);
-                    Volatile.Write(ref _hoverU, hu);
+                    Volatile.Write(ref _targetOpacity, 0f);
+                    WakeAnimator();
+                }
+                SetClickThrough(true);
+                return;
+            }
+
+            long now = Environment.TickCount64;
+            var h = _handlesProvider();
+            var g = _geo;
+            float curOp = Volatile.Read(ref _opacity);
+            bool inHotzone = false;
+            bool inTrackHit = false;
+
+            if (Win32.GetCursorPos(out var pt))
+            {
+                int hotzonePx = Math.Max(4, (int)Math.Round(_settings.BottomHotzoneLogicalPx * g.DpiScale));
+                bool inY = (h.IsTaskbarAutoHide && h.TaskbarEdge == Win32.ABE_BOTTOM)
+                    ? (pt.Y >= h.WorkBottom - hotzonePx - 6 && pt.Y <= h.WorkBottom - 3)
+                    : (pt.Y >= h.WorkBottom - hotzonePx && pt.Y <= h.WorkBottom + 2);
+                if (pt.X >= h.WorkLeft && pt.X <= h.WorkRight && inY)
+                {
+                    inHotzone = true;
+                }
+
+                // Narrow interactive band matching BottomHotzoneLogicalPx (and respecting auto-hide bottom 3px clearance)
+                if (curOp > 0.25f)
+                {
+                    var tr = GetInteractiveTrackScreenRect();
+                    if (pt.X >= tr.Left && pt.X <= tr.Right && pt.Y >= tr.Top && pt.Y <= tr.Bottom)
+                    {
+                        inTrackHit = true;
+                        float hu = Math.Clamp((pt.X - tr.Left) / Math.Max(1f, tr.Right - tr.Left), 0f, 1f);
+                        if (MathF.Abs(hu - Volatile.Read(ref _hoverU)) > 0.002f)
+                        {
+                            Volatile.Write(ref _hoverU, hu);
+                            Interlocked.Exchange(ref _visualDirty, 1);
+                            WakeAnimator();
+                        }
+                    }
                 }
             }
-        }
 
-        _pointerOnTrack = inTrackHit;
-
-        if (inHotzone || inTrackHit)
-        {
-            if (_hoverEnterTick == 0) _hoverEnterTick = now;
-            if (now - _hoverEnterTick >= HoverDwellMs || _opacity > 0.1f)
+            bool prevOnTrack = _pointerOnTrack;
+            _pointerOnTrack = inTrackHit;
+            if (prevOnTrack != inTrackHit)
             {
-                Volatile.Write(ref _lastActivityTick, now);
-                if (_targetOpacity < 1f)
+                Interlocked.Exchange(ref _visualDirty, 1);
+                WakeAnimator();
+            }
+
+            if (inHotzone || inTrackHit)
+            {
+                long enterTick = Volatile.Read(ref _hoverEnterTick);
+                if (enterTick == 0)
                 {
-                    Volatile.Write(ref _targetOpacity, 1f);
+                    enterTick = now;
+                    Volatile.Write(ref _hoverEnterTick, enterTick);
+                }
+                if (now - enterTick >= HoverDwellMs || curOp > 0.1f)
+                {
+                    Volatile.Write(ref _lastActivityTick, now);
+                    if (Volatile.Read(ref _targetOpacity) < 1f)
+                    {
+                        Volatile.Write(ref _targetOpacity, 1f);
+                        WakeAnimator();
+                    }
+                }
+            }
+            else
+            {
+                Volatile.Write(ref _hoverEnterTick, 0);
+            }
+
+            // Only disable click-through while cursor is actively hovering the visible indicator strip
+            SetClickThrough(!(inTrackHit && curOp > 0.25f));
+
+            // Auto fade out after idle delay (default 1.2s)
+            bool previewing = now < Volatile.Read(ref _previewUntilTick);
+            if (!inHotzone && !inTrackHit && !previewing && Volatile.Read(ref _targetOpacity) > 0f)
+            {
+                long idleMs = now - Volatile.Read(ref _lastActivityTick);
+                if (idleMs >= _settings.IndicatorFadeDelayMs)
+                {
+                    Volatile.Write(ref _targetOpacity, 0f);
                     WakeAnimator();
                 }
             }
         }
-        else
+        finally
         {
-            _hoverEnterTick = 0;
-        }
-
-        // Only disable click-through while cursor is actively hovering the visible indicator strip
-        SetClickThrough(!(inTrackHit && _opacity > 0.25f));
-
-        // Auto fade out after idle delay (default 1.2s)
-        bool previewing = now < Volatile.Read(ref _previewUntilTick);
-        if (!inHotzone && !inTrackHit && !previewing && _targetOpacity > 0f)
-        {
-            long idleMs = now - Volatile.Read(ref _lastActivityTick);
-            if (idleMs >= _settings.IndicatorFadeDelayMs)
-            {
-                Volatile.Write(ref _targetOpacity, 0f);
-                WakeAnimator();
-            }
+            Interlocked.Exchange(ref _hoverPolling, 0);
         }
     }
 
@@ -462,31 +498,28 @@ public sealed class LevelIndicatorWindow : IDisposable
 
     private void SetClickThrough(bool passThrough)
     {
-        if (_isTransparent == passThrough || _host.Handle == IntPtr.Zero || _disposed) return;
-        _isTransparent = passThrough;
+        if (_host.Handle == IntPtr.Zero || _disposed) return;
+        int nextVal = passThrough ? 1 : 0;
+        if (Interlocked.Exchange(ref _desiredTransparent, nextVal) == nextVal) return;
 
-        void Apply()
-        {
-            if (_disposed || _host.Handle == IntPtr.Zero) return;
-            uint ex = Win32.GetWindowLong(_host.Handle, Win32.GWL_EXSTYLE);
-            uint next = passThrough
-                ? (ex | Win32.WS_EX_TRANSPARENT)
-                : (ex & ~Win32.WS_EX_TRANSPARENT);
-            if (next != ex)
-            {
-                Win32.SetWindowLong(_host.Handle, Win32.GWL_EXSTYLE, next);
-                Win32.SetWindowPos(_host.Handle, IntPtr.Zero, 0, 0, 0, 0,
-                    Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE | Win32.SWP_FRAMECHANGED);
-            }
-        }
+        // Post to host window's own UI message queue so WS_EX_TRANSPARENT is always applied with the LATEST desired state
+        // on the owning UI thread (prevents out-of-order overwrites and cross-thread SetWindowPos shutdown deadlocks).
+        Win32.PostMessage(_host.Handle, WmAppSyncClickThrough, IntPtr.Zero, IntPtr.Zero);
+    }
 
-        if (_uiSyncContext != null && SynchronizationContext.Current != _uiSyncContext)
+    private void ApplyDesiredClickThroughOnHostThread()
+    {
+        if (_disposed || _host.Handle == IntPtr.Zero) return;
+        bool passThrough = Volatile.Read(ref _desiredTransparent) != 0;
+        uint ex = Win32.GetWindowLong(_host.Handle, Win32.GWL_EXSTYLE);
+        uint next = passThrough
+            ? (ex | Win32.WS_EX_TRANSPARENT)
+            : (ex & ~Win32.WS_EX_TRANSPARENT);
+        if (next != ex)
         {
-            _uiSyncContext.Post(_ => Apply(), null);
-        }
-        else
-        {
-            Apply();
+            Win32.SetWindowLong(_host.Handle, Win32.GWL_EXSTYLE, next);
+            Win32.SetWindowPos(_host.Handle, IntPtr.Zero, 0, 0, 0, 0,
+                Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE | Win32.SWP_FRAMECHANGED);
         }
     }
 
@@ -497,14 +530,16 @@ public sealed class LevelIndicatorWindow : IDisposable
         if (show)
         {
             var g = _geo;
+            // SWP_ASYNCWINDOWPOS prevents deadlocking with UI-thread Dispose().Join(2000).
             Win32.SetWindowPos(_host.Handle, new IntPtr(-1) /* HWND_TOPMOST */,
                 g.WinLeft, g.WinTop, g.WinWidth, g.WinHeight,
-                Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW);
+                Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW | Win32.SWP_ASYNCWINDOWPOS);
         }
         else
         {
             SetClickThrough(true);
             Win32.ShowWindowAsync(_host.Handle, Win32.SW_HIDE);
+            _hasLastFrame = false;
         }
     }
 
@@ -528,19 +563,41 @@ public sealed class LevelIndicatorWindow : IDisposable
 
         while (!_disposed)
         {
-            bool needsAnim = Math.Abs(_opacity - _targetOpacity) > 0.002f ||
-                             (_opacity > 0.002f && (_engine.IsAnimating || _pointerOnTrack || Math.Abs(_hoverBoost - (_pointerOnTrack ? 1f : 0f)) > 0.01f));
+            float targetOpNow = Volatile.Read(ref _targetOpacity);
+            float opNow = Volatile.Read(ref _opacity);
+            bool dirty = Volatile.Read(ref _visualDirty) != 0;
+            bool hoverConverging = MathF.Abs(_hoverBoost - (_pointerOnTrack ? 1f : 0f)) > 0.005f;
+            bool needsAnim = dirty || MathF.Abs(opNow - targetOpNow) > 0.002f ||
+                             (opNow > 0.002f && (_engine.IsAnimating || hoverConverging));
 
             if (!needsAnim)
             {
-                if (_opacity <= 0.002f && _isWindowShown)
+                if (opNow <= 0.002f && _isWindowShown)
                 {
                     var gIdle = _geo;
                     var emptyStyle = BuildCurrentStyle();
                     _renderer.Render(gIdle.TrackLeftPx, gIdle.SeamYPx, gIdle.TrackWidthPx, gIdle.BeamMaxHeightPx, gIdle.DpiScale, 0.5f, 0f, 0f, true, 0f, 0.5f, in emptyStyle);
                     EnsureWindowShownOnUiOrDirect(false);
                 }
-                _animWake.WaitOne(250);
+                // Sleep with 0% CPU wakeups until an event (activity/hover/preview/fade/geometry/dispose) wakes us.
+                int waitMs = Timeout.Infinite;
+                if (targetOpNow > 0.002f)
+                {
+                    // If previewing while hover timer might be paused (e.g. disabled settings preview), wake when preview ends.
+                    long previewEnd = Volatile.Read(ref _previewUntilTick);
+                    long now = Environment.TickCount64;
+                    if (previewEnd > now)
+                    {
+                        waitMs = (int)Math.Clamp(previewEnd - now + 20, 20, 5000);
+                    }
+                    else if (previewEnd > 0 && (!_settings.Enabled || !_settings.EnableBottomIndicator || _sleepDetector.IsSleeping))
+                    {
+                        Volatile.Write(ref _previewUntilTick, 0);
+                        Volatile.Write(ref _targetOpacity, 0f);
+                        continue;
+                    }
+                }
+                try { _animWake.WaitOne(waitMs); } catch (ObjectDisposedException) { break; }
                 if (_disposed) break;
                 lastSec = sw.Elapsed.TotalSeconds;
                 continue;
@@ -549,7 +606,7 @@ public sealed class LevelIndicatorWindow : IDisposable
             if (Win32.DwmFlush() != 0) Thread.Sleep(8);
             if (_disposed) break;
 
-            if (_targetOpacity > 0.002f && !_isWindowShown)
+            if (Volatile.Read(ref _targetOpacity) > 0.002f && !_isWindowShown)
             {
                 EnsureWindowShownOnUiOrDirect(true);
             }
@@ -560,23 +617,24 @@ public sealed class LevelIndicatorWindow : IDisposable
 
             // Refresh-rate-invariant wall-clock fade
             float targetOp = Volatile.Read(ref _targetOpacity);
-            if (_opacity < targetOp)
+            float op = Volatile.Read(ref _opacity);
+            if (op < targetOp)
             {
-                _opacity = Math.Min(targetOp, _opacity + (float)(dt / FadeInDurationSec));
+                op = Math.Min(targetOp, op + (float)(dt / FadeInDurationSec));
             }
-            else if (_opacity > targetOp)
+            else if (op > targetOp)
             {
-                _opacity = Math.Max(targetOp, _opacity - (float)(dt / FadeOutDurationSec));
+                op = Math.Max(targetOp, op - (float)(dt / FadeOutDurationSec));
             }
+            Volatile.Write(ref _opacity, op);
 
             float targetHover = _pointerOnTrack ? 1f : 0f;
             float hoverLerp = 1f - MathF.Exp(-(float)(dt * 14.0));
             _hoverBoost += (targetHover - _hoverBoost) * hoverLerp;
+            if (MathF.Abs(_hoverBoost - targetHover) <= 0.003f) _hoverBoost = targetHover;
 
-            // Smooth-step visual opacity curve
-            float easedOp = targetOp > 0.5f
-                ? (1f - MathF.Pow(1f - _opacity, 2.2f))
-                : (_opacity * _opacity);
+            // Symmetric smoothstep curve (no discontinuity when reversing mid-fade!)
+            float easedOp = LevelIndicatorRenderer.SmoothOpacity(op);
 
             double vp = Volatile.Read(ref _currentViewportX);
             double totalW = Math.Max(1.0, _engine.TotalWidth);
@@ -604,31 +662,72 @@ public sealed class LevelIndicatorWindow : IDisposable
 
             var g = _geo;
             var style = BuildCurrentStyle();
-            _renderer.Render(
-                g.TrackLeftPx,
-                g.SeamYPx,
-                g.TrackWidthPx,
-                g.BeamMaxHeightPx,
-                g.DpiScale,
-                beadCenterU,
-                easedOp,
-                centerGlow,
-                wrap,
-                _hoverBoost,
-                Volatile.Read(ref _hoverU),
-                in style);
+            float hoverU = Volatile.Read(ref _hoverU);
+            Interlocked.Exchange(ref _visualDirty, 0);
+
+            bool sameAsLast = _hasLastFrame &&
+                              ReferenceEquals(g, _lastGeo) &&
+                              style == _lastStyle &&
+                              wrap == _lastWrap &&
+                              MathF.Abs(easedOp - _lastOp) < 0.0005f &&
+                              MathF.Abs(beadCenterU - _lastBeadU) < 0.0002f &&
+                              MathF.Abs(centerGlow - _lastCenterGlow) < 0.0005f &&
+                              MathF.Abs(_hoverBoost - _lastHoverBoost) < 0.0005f &&
+                              MathF.Abs(hoverU - _lastHoverU) < 0.0005f;
+
+            if (!sameAsLast)
+            {
+                _renderer.Render(
+                    g.TrackLeftPx,
+                    g.SeamYPx,
+                    g.TrackWidthPx,
+                    g.BeamMaxHeightPx,
+                    g.DpiScale,
+                    beadCenterU,
+                    easedOp,
+                    centerGlow,
+                    wrap,
+                    _hoverBoost,
+                    hoverU,
+                    in style);
+                _hasLastFrame = true;
+                _lastGeo = g;
+                _lastStyle = style;
+                _lastWrap = wrap;
+                _lastOp = easedOp;
+                _lastBeadU = beadCenterU;
+                _lastCenterGlow = centerGlow;
+                _lastHoverBoost = _hoverBoost;
+                _lastHoverU = hoverU;
+            }
         }
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
+        if (Interlocked.Exchange(ref _disposeSignaled, 1) != 0) return;
         _disposed = true;
-        _hoverTimer.Dispose();
-        _animWake.Set();
-        _animThread.Join(300);
-        _animWake.Dispose();
-        _renderer.Dispose();
-        _host.Dispose();
+        try
+        {
+            using var timerDone = new ManualResetEvent(false);
+            if (_hoverTimer.Dispose(timerDone))
+            {
+                timerDone.WaitOne(500);
+            }
+        }
+        catch { }
+        try { _animWake.Set(); } catch { }
+
+        bool exited = false;
+        try { exited = _animThread.Join(2000); } catch { }
+        // Never dispose handles/resources while animation thread could still touch them.
+        if (exited)
+        {
+            try { _animWake.Dispose(); } catch { }
+            try { _renderer.Dispose(); } catch { }
+        }
+        try { _host.Dispose(); } catch { }
     }
+
+    private int _disposeSignaled;
 }
