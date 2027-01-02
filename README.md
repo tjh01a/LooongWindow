@@ -59,13 +59,15 @@
 
 ### 环境要求
 - Windows 10 19041+ / Windows 11（64 位）
-- 直接下载 `LooongWindow-v1.0.0-win-x64.zip` 解压运行 `LooongWindow.exe`（便携版需安装 [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)；若下载单文件独立版则无需额外运行时）
+- 直接下载 `LooongWindow-v1.1.0-win-x64-portable.zip`（约 7 MB，需 [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)）或 `LooongWindow-v1.1.0-win-x64-standalone.zip`（免安装运行时单文件版），解压运行 `LooongWindow.exe`（Release 版已彻底剔除调试模块以减小体积与占用）
 
 ### 默认操作
 | 操作 | 说明 |
 | --- | --- |
-| **桌面空白处滚轮** | 横向平滑滚动虚拟桌面 |
+| **桌面空白处滚轮 / 触控板双指横滑** | 横向平滑滚动虚拟桌面 |
 | **按住 `Alt` + 任意位置滚轮** | 全局触发横移（可在设置中修改为 `Ctrl` / `Shift` / 关闭） |
+| **`/` 或 `Ctrl+Space`** | 跨屏极速搜索桌面图标（可在设置「快捷键」页改键或清空禁用） |
+| **`Alt + 1~9`** | 一键丝滑飞跃到第 1~9 屏（可在设置「快捷键」页改修饰键或禁用） |
 | **`Ctrl` + 滚轮** | 实时缩放桌面图标大小 |
 | **底部水平仪双击** | 跳转至目标位置 / 双击中央回到原点 |
 | **托盘图标右键** | 打开设置、暂停/恢复、回原点、退出 |

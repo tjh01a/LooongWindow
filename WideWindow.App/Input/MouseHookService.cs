@@ -35,7 +35,9 @@ public sealed class MouseHookService : IDisposable
     private int _disposeSignaled;
 
     public bool VerboseWheelLog { get; set; }
+#if DEBUG
     public DebugVisualHud? VisualHud { get; set; }
+#endif
 
     public event Action<int>? ScrollImpulse;
     public event Action? HotzoneWheelTriggered;
@@ -155,7 +157,11 @@ public sealed class MouseHookService : IDisposable
                 uint msg = (uint)wParam;
                 if (msg == Win32.WM_MOUSEWHEEL)
                 {
-                    if (TryHandleMouseWheel(lParam)) return (IntPtr)1;
+                    if (TryHandleMouseWheel(lParam, isHorizontal: false)) return (IntPtr)1;
+                }
+                else if (msg == Win32.WM_MOUSEHWHEEL)
+                {
+                    if (TryHandleMouseWheel(lParam, isHorizontal: true)) return (IntPtr)1;
                 }
                 else if (msg == Win32.WM_LBUTTONDOWN || msg == Win32.WM_LBUTTONUP ||
                          msg == Win32.WM_RBUTTONDOWN || msg == Win32.WM_RBUTTONUP)
@@ -168,12 +174,14 @@ public sealed class MouseHookService : IDisposable
                         ThreadPool.QueueUserWorkItem(static h => { try { ((Action)h!)(); } catch { } }, btnHandler);
                     }
 
+#if DEBUG
                     if (VisualHud is { IsEnabled: true } hud)
                     {
                         var hs = Marshal.PtrToStructure<Win32.MSLLHOOKSTRUCT>(lParam);
                         bool isRight = msg == Win32.WM_RBUTTONDOWN || msg == Win32.WM_RBUTTONUP;
                         hud.NotifyMouseButton(hs.pt.X, hs.pt.Y, isRight, isDown);
                     }
+#endif
                 }
             }
         }
@@ -185,11 +193,13 @@ public sealed class MouseHookService : IDisposable
         return Win32.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
     }
 
-    private bool TryHandleMouseWheel(IntPtr lParam)
+    private bool TryHandleMouseWheel(IntPtr lParam, bool isHorizontal)
     {
         var hookStruct = Marshal.PtrToStructure<Win32.MSLLHOOKSTRUCT>(lParam);
         short wheelDelta = Win32.GetWheelDelta(hookStruct.mouseData);
         if (wheelDelta == 0) return false;
+        // Precision Touchpad / WM_MOUSEHWHEEL uses positive = scroll right (opposite of vertical wheel convention).
+        if (isHorizontal) wheelDelta = wheelDelta == short.MinValue ? short.MaxValue : (short)-wheelDelta;
 
         DebugLogger.Telemetry.WheelEventsSeen++;
 
@@ -331,6 +341,7 @@ public sealed class MouseHookService : IDisposable
     {
         if (intercepted) DebugLogger.Telemetry.WheelEventsIntercepted++;
 
+#if DEBUG
         bool hudActive = VisualHud is { IsEnabled: true };
         if (VerboseWheelLog)
         {
@@ -345,6 +356,7 @@ public sealed class MouseHookService : IDisposable
         }
 
         if (hudActive) VisualHud!.NotifyWheel(pt.X, pt.Y, delta, decision, intercepted);
+#endif
     }
 
     private static bool IsConfiguredModifierPressed(ScrollModifierKey key) => key switch

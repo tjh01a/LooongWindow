@@ -509,6 +509,39 @@ public static class DesktopShellService
         Action<DesktopSortMode> OnSort,
         Action OnRefresh);
 
+    /// <summary>
+    /// Pre-warms Windows Shell context menu extensions on the background STA thread after startup so the user's
+    /// first right-click opens quickly instead of stalling ~1s cold-loading third-party Shell extensions.
+    /// </summary>
+    public static void WarmupContextMenuExtensions()
+    {
+        if (SHGetDesktopFolder(out IShellFolder? desktop) != 0 || desktop == null) return;
+        try
+        {
+            Guid iid = IID_IContextMenu;
+            if (desktop.CreateViewObject(IntPtr.Zero, ref iid, out object? cmObj) != 0 || cmObj == null) return;
+            try
+            {
+                var cm = (IContextMenu)cmObj;
+                IntPtr hMenu = CreatePopupMenu();
+                if (hMenu != IntPtr.Zero)
+                {
+                    try { cm.QueryContextMenu(hMenu, 0, 1, 0x7E00, CMF_NORMAL | CMF_EXPLORE); }
+                    finally { DestroyMenu(hMenu); }
+                }
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(cmObj);
+            }
+        }
+        catch { }
+        finally
+        {
+            Marshal.ReleaseComObject(desktop);
+        }
+    }
+
     public static void ShowBackgroundContextMenu(
         IntPtr ownerHwnd,
         Point screenPt,
@@ -1098,7 +1131,7 @@ public static class DesktopShellService
                         }
                     }
                     int blurA = (acc + 8) >> 4;
-                    int shadowA = Math.Min(235, (blurA * 230) >> 7);
+                    int shadowA = Math.Min(244, (blurA * 255) >> 7);
 
                     int sp = srcRow + x * 4;
                     int tb = src[sp];

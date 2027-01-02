@@ -147,12 +147,14 @@ public sealed class FrameConductor : IDisposable
                     }
                 }
 
+#if DEBUG
                 if (SpringTrace.Enabled)
                 {
                     int vpInt = (int)Math.Round(vp);
                     _windowDriver.TryGetTraceSample(vpInt, out int exp, out int applied, out int act);
                     SpringTrace.Frame(dt * 1000.0, vp, vpInt, _engine.LastVelocityX, exp, applied, act, stillAnimating);
                 }
+#endif
             }
         }
         catch (Exception ex)

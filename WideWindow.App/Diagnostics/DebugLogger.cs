@@ -222,6 +222,9 @@ public static class DebugLogger
 
     public static void InitSession()
     {
+#if !DEBUG
+        return;
+#else
         try
         {
             Directory.CreateDirectory(AppSettings.DataDirectory);
@@ -250,10 +253,14 @@ public static class DebugLogger
                 _writerThread.Start();
             }
         }
+#endif
     }
 
     public static void Log(string category, string message)
     {
+#if !DEBUG
+        return;
+#else
         string line = $"[{DateTime.Now:HH:mm:ss.fff}] [{category}] {message}";
         lock (RecentLock)
         {
@@ -287,6 +294,7 @@ public static class DebugLogger
         {
             try { DiskWake.Set(); } catch (ObjectDisposedException) { }
         }
+#endif
     }
 
     public static string DrainPendingDebugUiLines()

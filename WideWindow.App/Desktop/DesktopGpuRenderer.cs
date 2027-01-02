@@ -320,12 +320,15 @@ public sealed class DesktopGpuRenderer : IDisposable
                     KeyDown?.Invoke((Keys)m.WParam.ToInt32());
                     return;
                 case Win32.WM_SYSKEYDOWN:
-                    if ((Keys)m.WParam.ToInt32() == Keys.Enter)
                     {
-                        KeyDown?.Invoke(Keys.Enter | Keys.Alt);
-                        return;
+                        Keys vk = (Keys)m.WParam.ToInt32();
+                        if (vk != Keys.F4 && vk != Keys.Tab && vk != Keys.Escape)
+                        {
+                            KeyDown?.Invoke(vk | Keys.Alt);
+                            return;
+                        }
+                        break;
                     }
-                    break;
                 case Win32.WM_CHAR:
                     {
                         char ch = (char)m.WParam.ToInt32();

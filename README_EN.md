@@ -59,13 +59,15 @@
 
 ### Requirements
 - Windows 10 19041+ / Windows 11 (x64)
-- Download `LooongWindow-v1.0.0-win-x64.zip`, extract, and run `LooongWindow.exe` (portable build requires [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)).
+- Download `LooongWindow-v1.1.0-win-x64-portable.zip` (~7 MB, requires [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)) or `LooongWindow-v1.1.0-win-x64-standalone.zip` (self-contained single-file, no runtime needed), extract, and run `LooongWindow.exe`. Release builds strip all developer debug tools for minimal footprint.
 
 ### Controls
 | Action | Description |
 | --- | --- |
-| **Mouse wheel on empty desktop** | Smoothly scroll the ultrawide workspace horizontally |
+| **Mouse wheel on desktop / Touchpad horizontal swipe** | Smoothly scroll the ultrawide workspace horizontally |
 | **`Alt` + Wheel anywhere** | Global horizontal scroll (configurable to `Ctrl` / `Shift` / Off) |
+| **`/` or `Ctrl+Space`** | Cross-screen quick icon search (customizable or clearable in Settings -> Shortcuts) |
+| **`Alt + 1–9`** | Glide directly to screen 1–9 (customizable modifier or disable in Settings -> Shortcuts) |
 | **`Ctrl` + Wheel** | Zoom desktop icon size live |
 | **Double-click bottom indicator** | Glide-jump to position / double-click center to return to origin |
 | **Right-click tray icon** | Open Settings, Pause/Resume, Return to Origin, Exit |

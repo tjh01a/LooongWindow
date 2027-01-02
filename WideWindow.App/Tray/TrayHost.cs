@@ -194,9 +194,12 @@ public sealed class TrayHost : ApplicationContext
     private readonly Font _boldMenuFont;
     private readonly NotifyIcon _trayIcon;
     private Icon _currentTrayIcon;
+    private readonly SynchronizationContext? _uiSyncContext;
+#if DEBUG
     private readonly DebugVisualHud _visualHud;
-    private readonly DebugWindow _debugWindow;
-    private readonly SettingsWindow _settingsWindow;
+    private DebugWindow? _debugWindow;
+#endif
+    private SettingsWindow? _settingsWindow;
     private readonly Action _onLanguageChangedHandler;
     private readonly Action<bool, string> _onSleepStateChangedHandler;
 
@@ -218,11 +221,13 @@ public sealed class TrayHost : ApplicationContext
     private readonly ToolStripMenuItem _modeBItem;
     private readonly ToolStripMenuItem _wrapModeItem;
     private readonly ToolStripMenuItem _widthMenuItem;
+#if DEBUG
     private readonly ToolStripMenuItem _devHudItem;
+    private bool _prevVerboseWheelLog;
+#endif
 
     private volatile bool _exiting;
     private volatile bool _pausedForLock;
-    private bool _prevVerboseWheelLog;
     private int _unlockDebounceGen;
     private int _displayResetDebounceGen;
     private int _themeDebounceGen;
@@ -253,6 +258,7 @@ public sealed class TrayHost : ApplicationContext
         _edgeGlow = edgeGlow ?? EdgeGlowWindow.Instance;
         _mouseHook = mouseHook;
         _sleepDetector = sleepDetector;
+        _uiSyncContext = SynchronizationContext.Current;
 
         _msgWindow = new SystemMessageWindow(
             onShutdown: () => PerformSafeShutdown(exitApp: false, restoreFromPermanentBackup: false),
@@ -321,8 +327,10 @@ public sealed class TrayHost : ApplicationContext
         var previewBarItem = new ToolStripMenuItem("预览底部水平仪光条", null, (_, _) => _indicator?.TriggerPreview(2600));
         var pullBackWinsItem = new ToolStripMenuItem("紧急拉回所有窗口到主屏", null, (_, _) => _windowDriver.PullAllWindowsBackToSafeScreen(resetVirtualCoords: false));
         var resetVirtualItem = new ToolStripMenuItem("重置虚拟图标布局为原始位置", null, (_, _) => _driver.ResetVirtualLayoutToNative());
+#if DEBUG
         var debugItem = new ToolStripMenuItem("开发者调试台 (Debug Inspector)", null, (_, _) => ShowDebugWindow());
         _devHudItem = new ToolStripMenuItem("开发者屏幕调试 HUD (录屏显操作)", null, (_, _) => ToggleVisualHud());
+#endif
 
         var restoreAndExitItem = new ToolStripMenuItem("恢复原始桌面并退出", null, (_, _) => PerformSafeShutdown(exitApp: true, restoreFromPermanentBackup: true))
         {
@@ -345,8 +353,10 @@ public sealed class TrayHost : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(pullBackWinsItem);
         menu.Items.Add(resetVirtualItem);
+#if DEBUG
         menu.Items.Add(debugItem);
         menu.Items.Add(_devHudItem);
+#endif
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(restoreAndExitItem);
         menu.Items.Add(exitKeepLayoutItem);
@@ -355,17 +365,60 @@ public sealed class TrayHost : ApplicationContext
         _onLanguageChangedHandler = () =>
         {
             if (_exiting) return;
-            try { _settingsWindow?.Dispatcher.BeginInvoke(new Action(() => { if (!_exiting) RefreshMenuState(); })); } catch { }
+            PostToUiThread(() => { if (!_exiting) RefreshMenuState(); });
         };
         Loc.LanguageChanged += _onLanguageChangedHandler;
 
         menu.Opening += (_, _) => RefreshMenuState();
 
+#if DEBUG
         _visualHud = new DebugVisualHud(_settings, _engine, _driver, _windowDriver, _sleepDetector);
         _mouseHook.VisualHud = _visualHud;
-        _debugWindow = new DebugWindow(_settings, _engine, _driver, _windowDriver, _indicator, _mouseHook, _sleepDetector, SwitchWorkMode, _visualHud);
+#endif
 
-        _settingsWindow = new SettingsWindow(
+        _msgWindow.UpdateGlobalHotkey(_settings.ModeSwitchHotkey);
+
+        _trayIcon = new NotifyIcon
+        {
+            Icon = _currentTrayIcon,
+            Text = "LooongWindow",
+            ContextMenuStrip = menu,
+            Visible = true
+        };
+        _trayIcon.DoubleClick += (_, _) => ShowSettingsWindow();
+
+        _onSleepStateChangedHandler = (_, _) =>
+        {
+            if (!_exiting)
+            {
+                PostToUiThread(() => { if (!_exiting) RefreshTrayIcon(); });
+            }
+        };
+        _sleepDetector.SleepStateChanged += _onSleepStateChangedHandler;
+
+        if (!silentStart)
+        {
+            ShowStartupNotice(recoveredFromCrash);
+            ShowSettingsWindow();
+        }
+    }
+
+    private void PostToUiThread(Action action)
+    {
+        if (_uiSyncContext != null && SynchronizationContext.Current != _uiSyncContext)
+        {
+            try { _uiSyncContext.Post(_ => action(), null); } catch { }
+        }
+        else
+        {
+            action();
+        }
+    }
+
+    private SettingsWindow GetOrCreateSettingsWindow()
+    {
+        if (_settingsWindow != null) return _settingsWindow;
+        var win = new SettingsWindow(
             _settings,
             _engine,
             _driver,
@@ -390,53 +443,49 @@ public sealed class TrayHost : ApplicationContext
             onResetVirtualLayout: () => _driver.ResetVirtualLayoutToNative(),
             onOpenLogsDir: OpenDebugLogsDirectory,
             sleepDetector: _sleepDetector);
-        System.Windows.Forms.Integration.ElementHost.EnableModelessKeyboardInterop(_settingsWindow);
-
-        _msgWindow.UpdateGlobalHotkey(_settings.ModeSwitchHotkey);
-
-        _trayIcon = new NotifyIcon
+        System.Windows.Forms.Integration.ElementHost.EnableModelessKeyboardInterop(win);
+        win.Closed += (_, _) =>
         {
-            Icon = _currentTrayIcon,
-            Text = "LooongWindow",
-            ContextMenuStrip = menu,
-            Visible = true
-        };
-        _trayIcon.DoubleClick += (_, _) => ShowSettingsWindow();
-
-        _onSleepStateChangedHandler = (_, _) =>
-        {
-            if (!_exiting)
+            if (ReferenceEquals(_settingsWindow, win)) _settingsWindow = null;
+            // Reclaim WPF visual tree & DirectWrite caches once settings window closes.
+            Task.Delay(1500).ContinueWith(_ =>
             {
-                try { _settingsWindow.Dispatcher.BeginInvoke(() => { if (!_exiting) RefreshTrayIcon(); }); } catch { }
-            }
+                if (!_exiting && _settingsWindow == null)
+                {
+                    GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+                }
+            });
         };
-        _sleepDetector.SleepStateChanged += _onSleepStateChangedHandler;
-
-        if (!silentStart)
-        {
-            ShowStartupNotice(recoveredFromCrash);
-            ShowSettingsWindow();
-        }
+        _settingsWindow = win;
+        return win;
     }
 
     public void ShowSettingsWindow()
     {
         if (_exiting) return;
-        if (!_settingsWindow.IsVisible) _settingsWindow.Show();
-        if (_settingsWindow.WindowState == System.Windows.WindowState.Minimized)
-            _settingsWindow.WindowState = System.Windows.WindowState.Normal;
-        _settingsWindow.Activate();
+        var win = GetOrCreateSettingsWindow();
+        if (!win.IsVisible) win.Show();
+        if (win.WindowState == System.Windows.WindowState.Minimized)
+            win.WindowState = System.Windows.WindowState.Normal;
+        win.Activate();
     }
 
     public void ShowDebugWindow()
     {
-        if (_exiting || _debugWindow.IsDisposed) return;
+#if DEBUG
+        if (_exiting) return;
+        if (_debugWindow == null || _debugWindow.IsDisposed)
+        {
+            _debugWindow = new DebugWindow(_settings, _engine, _driver, _windowDriver, _indicator, _mouseHook, _sleepDetector, SwitchWorkMode, _visualHud);
+        }
         if (!_debugWindow.Visible) _debugWindow.Show();
         if (_debugWindow.WindowState == FormWindowState.Minimized)
             _debugWindow.WindowState = FormWindowState.Normal;
         _debugWindow.Activate();
+#endif
     }
 
+#if DEBUG
     private void ToggleVisualHud()
     {
         if (_exiting) return;
@@ -444,8 +493,9 @@ public sealed class TrayHost : ApplicationContext
         if (next) _prevVerboseWheelLog = _mouseHook.VerboseWheelLog;
         _visualHud.SetEnabled(next);
         _mouseHook.VerboseWheelLog = next ? true : _prevVerboseWheelLog;
-        _debugWindow.SyncHudCheckbox(next);
+        if (_debugWindow != null && !_debugWindow.IsDisposed) _debugWindow.SyncHudCheckbox(next);
     }
+#endif
 
     private void ShowStartupNotice(bool recoveredFromCrash)
     {
@@ -537,16 +587,12 @@ public sealed class TrayHost : ApplicationContext
         Task.Delay(200).ContinueWith(_ =>
         {
             if (_exiting || gen != Volatile.Read(ref _themeDebounceGen)) return;
-            try
+            PostToUiThread(() =>
             {
-                _settingsWindow.Dispatcher.BeginInvoke(() =>
-                {
-                    if (_exiting || gen != Volatile.Read(ref _themeDebounceGen)) return;
-                    RefreshTrayIcon();
-                    _settingsWindow.RefreshThemeAndPage();
-                });
-            }
-            catch { }
+                if (_exiting || gen != Volatile.Read(ref _themeDebounceGen)) return;
+                RefreshTrayIcon();
+                _settingsWindow?.RefreshThemeAndPage();
+            });
         });
     }
 
@@ -566,7 +612,9 @@ public sealed class TrayHost : ApplicationContext
         _modeAItem.Checked = _settings.WorkMode == WorkMode.ModeA_IconsOnly;
         _modeBItem.Checked = _settings.WorkMode == WorkMode.ModeB_Ultrawide;
         _wrapModeItem.Checked = _settings.BoundaryMode == BoundaryMode.WrapAround;
+#if DEBUG
         _devHudItem.Checked = _visualHud.IsEnabled;
+#endif
 
         foreach (ToolStripItem item in _widthMenuItem.DropDownItems)
         {
@@ -672,23 +720,19 @@ public sealed class TrayHost : ApplicationContext
         Task.Delay(delayMs).ContinueWith(_ =>
         {
             if (_exiting || _pausedForLock || gen != Volatile.Read(ref _unlockDebounceGen)) return;
-            try
+            PostToUiThread(() =>
             {
-                _settingsWindow.Dispatcher.BeginInvoke(() =>
+                if (_exiting || _pausedForLock || gen != Volatile.Read(ref _unlockDebounceGen)) return;
+                _mouseHook.EnsureHookHealthy();
+                HandleSafeModeReset(reason);
+                if (_settings.Enabled)
                 {
-                    if (_exiting || _pausedForLock || gen != Volatile.Read(ref _unlockDebounceGen)) return;
-                    _mouseHook.EnsureHookHealthy();
-                    HandleSafeModeReset(reason);
-                    if (_settings.Enabled)
-                    {
-                        _driver.ResumeFromPause();
-                        bool sleeping = _sleepDetector.IsSleeping;
-                        _indicator?.HandleSleepStateChanged(sleeping);
-                        _edgeGlow?.HandleSleepStateChanged(sleeping);
-                    }
-                });
-            }
-            catch { }
+                    _driver.ResumeFromPause();
+                    bool sleeping = _sleepDetector.IsSleeping;
+                    _indicator?.HandleSleepStateChanged(sleeping);
+                    _edgeGlow?.HandleSleepStateChanged(sleeping);
+                }
+            });
         });
     }
 
@@ -705,15 +749,11 @@ public sealed class TrayHost : ApplicationContext
         Task.Delay(180).ContinueWith(_ =>
         {
             if (_exiting || _pausedForLock || gen != Volatile.Read(ref _displayResetDebounceGen)) return;
-            try
+            PostToUiThread(() =>
             {
-                _settingsWindow.Dispatcher.BeginInvoke(() =>
-                {
-                    if (_exiting || _pausedForLock || gen != Volatile.Read(ref _displayResetDebounceGen)) return;
-                    HandleSafeModeReset(reason);
-                });
-            }
-            catch { }
+                if (_exiting || _pausedForLock || gen != Volatile.Read(ref _displayResetDebounceGen)) return;
+                HandleSafeModeReset(reason);
+            });
         });
     }
 
@@ -810,10 +850,12 @@ public sealed class TrayHost : ApplicationContext
         try { StatePersistence.ReleaseRunLock(); } catch { }
 
         // 5. UI surfaces & tray icon.
-        try { _settingsWindow.ForceClose(); } catch { }
+        try { _settingsWindow?.ForceClose(); } catch { }
+#if DEBUG
         try { _visualHud.Dispose(); } catch { }
-        try { _debugWindow.ForceClose(); } catch { }
-        try { _debugWindow.Dispose(); } catch { }
+        try { _debugWindow?.ForceClose(); } catch { }
+        try { _debugWindow?.Dispose(); } catch { }
+#endif
         try { _trayIcon.Visible = false; _trayIcon.Dispose(); } catch { }
         try { _contextMenu.Dispose(); } catch { }
         try { _boldMenuFont.Dispose(); } catch { }

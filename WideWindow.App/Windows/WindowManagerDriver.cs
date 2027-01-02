@@ -865,7 +865,9 @@ public sealed class WindowManagerDriver : IDisposable
         t.LastWinSkippedUnchanged = skippedUnchanged;
         t.LastWinSlowestName = targets.Count > 0 ? slowestName : "-";
         t.LastWinSlowestMs = targets.Count > 0 ? slowestMs : 0;
+#if DEBUG
         if (SpringTrace.Enabled) SpringTrace.Batch(viewportX, workMs, targets.Count);
+#endif
     }
 
     private void CommitMoveResults(List<WindowMoveItem> items, HashSet<IntPtr>? failedSet)
@@ -2164,6 +2166,7 @@ public sealed class WindowManagerDriver : IDisposable
         return sb.ToString().TrimEnd();
     }
 
+#if DEBUG
     public List<HudWindowBadge> GetHudWindowBadges()
     {
         var list = new List<HudWindowBadge>();
@@ -2177,6 +2180,7 @@ public sealed class WindowManagerDriver : IDisposable
         }
         return list;
     }
+#endif
 
     public string GetDiagnosticSummary()
     {

@@ -59,6 +59,11 @@ public sealed class AppSettings
     // Stage 4: Global mode-switch hotkey (empty by default per spec)
     public string ModeSwitchHotkey { get; set; } = string.Empty;
 
+    // Desktop shortcuts: empty string / None disables the hotkey cleanly
+    public string QuickSearchHotkey { get; set; } = "Ctrl+Space";
+    public bool EnableSlashQuickSearch { get; set; } = true;
+    public ScrollModifierKey ScreenJumpModifierKey { get; set; } = ScrollModifierKey.Alt;
+
     // UI language: "zh" (Chinese, default) or "en" (English)
     public string UiLanguage { get; set; } = "zh";
 

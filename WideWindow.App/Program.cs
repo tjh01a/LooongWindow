@@ -57,8 +57,10 @@ internal static class Program
 
         AppSettings.MigrateLegacyDataIfNeeded();
         ApplicationConfiguration.Initialize();
+#if DEBUG
         DebugLogger.InitSession();
         SpringTrace.InitIfRequested();
+#endif
 
         // Latency tuning: High priority + opt out of Windows 11 EcoQoS throttling.
         // Note: timeBeginPeriod(1) is deferred until after pre-flight checks so every exit path balances timeEndPeriod(1).
@@ -281,8 +283,10 @@ internal static class Program
             try { Watchdog.SignalCleanExitAndStop(watchdogProcess); } catch { }
 
             if (timerPeriodSet) { try { Win32.timeEndPeriod(1); } catch { } }
+#if DEBUG
             SpringTrace.Close();
             DebugLogger.FlushAndStop();
+#endif
         }
     }
 

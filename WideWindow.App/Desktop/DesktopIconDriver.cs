@@ -104,11 +104,12 @@ public sealed class DesktopIconDriver : IDisposable
     private int _cyDrag;
     private readonly System.Windows.Forms.Timer _edgeScrollTimer;
 
-    // Inline F2 rename overlay form
+    // Inline F2 rename overlay form & quick-search overlay
     private Form? _renameForm;
     private Font? _renameFont;
     private string? _renamingKey;
     private int _desktopIconSizePx;
+    private QuickSearchOverlay? _quickSearch;
 
     // Real-time desktop filesystem watchers (User Desktop + Public Desktop) + dedicated STA sync thread
     private FileSystemWatcher? _userDesktopWatcher;
@@ -540,6 +541,16 @@ public sealed class DesktopIconDriver : IDisposable
             }
 
             StartDesktopWatchers();
+
+            // Pre-warm Shell context menu extensions 3s after startup on background STA thread
+            // so the user's first right-click opens quickly instead of stalling ~1s cold-loading extensions.
+            Task.Delay(3000).ContinueWith(_ =>
+            {
+                if (!_disposed)
+                {
+                    DesktopShellService.QueueShellVerbOnStaThread(DesktopShellService.WarmupContextMenuExtensions);
+                }
+            });
 
             DebugLogger.Telemetry.ActiveEngine = "RouteA_NativeSpriteCanvas";
             DebugLogger.Telemetry.Phase = _phase.ToString();
@@ -1086,6 +1097,39 @@ public sealed class DesktopIconDriver : IDisposable
             return;
         }
 
+        if (!string.IsNullOrWhiteSpace(_settings.QuickSearchHotkey) &&
+            HotkeyHelper.TryParse(_settings.QuickSearchHotkey, out uint qsMods, out uint qsVk))
+        {
+            uint curMods = (ctrl ? Win32.MOD_CONTROL : 0u) | (alt ? Win32.MOD_ALT : 0u) | (shift ? Win32.MOD_SHIFT : 0u);
+            if (curMods == (qsMods & (Win32.MOD_CONTROL | Win32.MOD_ALT | Win32.MOD_SHIFT)) && (uint)keyCode == qsVk)
+            {
+                ShowQuickSearchOverlay();
+                return;
+            }
+        }
+
+        if (_settings.EnableSlashQuickSearch && !ctrl && !alt && !shift && keyCode == Keys.OemQuestion)
+        {
+            ShowQuickSearchOverlay();
+            return;
+        }
+
+        if (_settings.ScreenJumpModifierKey != ScrollModifierKey.None && keyCode >= Keys.D1 && keyCode <= Keys.D9)
+        {
+            bool modMatch = _settings.ScreenJumpModifierKey switch
+            {
+                ScrollModifierKey.Alt => alt && !ctrl && !shift,
+                ScrollModifierKey.Ctrl => ctrl && !alt && !shift,
+                ScrollModifierKey.Shift => shift && !ctrl && !alt,
+                _ => false
+            };
+            if (modMatch)
+            {
+                JumpToScreenIndex(keyCode - Keys.D1);
+                return;
+            }
+        }
+
         if (ctrl && keyCode == Keys.A)
         {
             lock (_stateLock)
@@ -1175,6 +1219,7 @@ public sealed class DesktopIconDriver : IDisposable
     {
         if (_disposed || _phase != DesktopPhase.CanvasActive || _renameForm != null) return;
         if ((Control.ModifierKeys & (Keys.Control | Keys.Alt)) != 0) return;
+        if (_settings.EnableSlashQuickSearch && ch == '/') return; // Handled by QuickSearchOverlay in OnCanvasKeyDown
         if (char.IsWhiteSpace(ch) && string.IsNullOrEmpty(_typeAheadBuffer)) return;
 
         long now = Environment.TickCount64;
@@ -1324,6 +1369,85 @@ public sealed class DesktopIconDriver : IDisposable
             double maxScroll = Math.Max(1.0, _engine.TotalWidth - _handles.ScreenWidth);
             _engine.ScrollTo(Math.Clamp(targetVp, 0.0, maxScroll) / maxScroll);
         }
+    }
+
+    public void JumpToScreenIndex(int zeroBasedScreenIndex)
+    {
+        int mult = Math.Max(1, _settings.ScreenMultiplier);
+        if (zeroBasedScreenIndex < 0 || zeroBasedScreenIndex >= mult) return;
+        double targetVp = zeroBasedScreenIndex * (double)_handles.ScreenWidth;
+        if (_settings.BoundaryMode == BoundaryMode.WrapAround)
+        {
+            double total = Math.Max(1.0, _engine.TotalWidth);
+            _engine.ScrollTo(VirtualSpaceEngine.WrapPositive(targetVp, total) / total, easeOutDurationMs: 280);
+        }
+        else
+        {
+            double maxScroll = Math.Max(1.0, _engine.TotalWidth - _handles.ScreenWidth);
+            _engine.ScrollTo(Math.Clamp(targetVp, 0.0, maxScroll) / maxScroll, easeOutDurationMs: 280);
+        }
+    }
+
+    private void ShowQuickSearchOverlay()
+    {
+        if (_disposed || _phase != DesktopPhase.CanvasActive) return;
+        CloseRenameBox();
+        if (_quickSearch != null && !_quickSearch.IsDisposed)
+        {
+            _quickSearch.Activate();
+            return;
+        }
+
+        List<QuickSearchOverlay.SearchEntry> entries;
+        int screenW = Math.Max(1, _handles.ScreenWidth);
+        int totalW = Math.Max(screenW, _engine.TotalWidth);
+        lock (_stateLock)
+        {
+            entries = _icons
+                .Select(ic =>
+                {
+                    double vx = _settings.BoundaryMode == BoundaryMode.WrapAround
+                        ? VirtualSpaceEngine.WrapPositive(ic.VirtualX, totalW)
+                        : Math.Max(0, ic.VirtualX);
+                    int screenNum = Math.Clamp((int)(vx / screenW) + 1, 1, Math.Max(1, _settings.ScreenMultiplier));
+                    return new QuickSearchOverlay.SearchEntry(ic.Key, ic.DisplayName, screenNum);
+                })
+                .OrderBy(e => e.ScreenNumber)
+                .ThenBy(e => e.DisplayName, StringComparer.CurrentCultureIgnoreCase)
+                .ToList();
+        }
+
+        var monBounds = new Rectangle(_handles.MonitorLeft, _handles.MonitorTop, _handles.ScreenWidth, _handles.ScreenHeight);
+        var overlay = new QuickSearchOverlay(entries, monBounds, _handles.Dpi > 0 ? _handles.Dpi : 96u, (key, openNow) =>
+        {
+            TrackedIcon? target = null;
+            lock (_stateLock)
+            {
+                if (_iconsByKey.TryGetValue(key, out target))
+                {
+                    _selectedKeys.Clear();
+                    _selectedKeys.Add(target.Key);
+                }
+            }
+            if (target != null)
+            {
+                EnsureIconVisible(target);
+                RenderCurrentFrameInternal(_engine.CurrentViewportX);
+                if (openNow && target.ShellItem != null)
+                {
+                    var si = target.ShellItem;
+                    IntPtr owner = _gpu?.OverlayHandle ?? IntPtr.Zero;
+                    DesktopShellService.QueueShellVerbOnStaThread(() => DesktopShellService.OpenItem(si, owner));
+                }
+            }
+        });
+        overlay.FormClosed += (_, _) =>
+        {
+            if (ReferenceEquals(_quickSearch, overlay)) _quickSearch = null;
+            overlay.Dispose();
+        };
+        _quickSearch = overlay;
+        overlay.Show();
     }
 
     public void RefreshDesktopAsync()
@@ -2764,6 +2888,7 @@ public sealed class DesktopIconDriver : IDisposable
         _edgeScrollTimer.Stop();
         _edgeScrollTimer.Dispose();
         try { CloseRenameBox(); } catch { }
+        try { _quickSearch?.Close(); _quickSearch?.Dispose(); _quickSearch = null; } catch { }
     }
 
     private int _disposeSignaled;
