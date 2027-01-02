@@ -236,23 +236,27 @@ public sealed class DesktopGpuRenderer : IDisposable
                 if (wpEngine != IntPtr.Zero && Win32.IsWindowVisible(wpEngine))
                 {
                     IntPtr aboveWpe = Win32.GetWindow(wpEngine, Win32.GW_HWNDPREV);
-                    if (aboveWpe != IntPtr.Zero && aboveWpe != Handle) insertAfter = aboveWpe;
+                    if (aboveWpe != IntPtr.Zero && aboveWpe != Handle &&
+                        (Win32.GetWindowLong(aboveWpe, Win32.GWL_EXSTYLE) & Win32.WS_EX_TOPMOST) == 0)
+                    {
+                        insertAfter = aboveWpe;
+                    }
                 }
             }
 
             if (insertAfter == IntPtr.Zero)
             {
-                insertAfter = Win32.FindWindow("Shell_TrayWnd", null);
-            }
-
-            if (insertAfter == IntPtr.Zero)
-            {
-                insertAfter = Win32.HWND_BOTTOM;
+                // Never pass Shell_TrayWnd (WS_EX_TOPMOST) as hwndInsertAfter for a non-topmost window,
+                // otherwise Windows promotes/fights Z-order with the taskbar. HWND_NOTOPMOST keeps us
+                // strictly below all topmost windows (including taskbar) and above Progman.
+                insertAfter = Win32.HWND_NOTOPMOST;
             }
 
             LastZOrderInfo = insertAfter == Win32.HWND_BOTTOM
                 ? "HWND_BOTTOM"
-                : $"below 0x{insertAfter.ToInt64():X}[{Win32.GetClassNameString(insertAfter)}]";
+                : insertAfter == Win32.HWND_NOTOPMOST
+                    ? "HWND_NOTOPMOST"
+                    : $"below 0x{insertAfter.ToInt64():X}[{Win32.GetClassNameString(insertAfter)}]";
             return insertAfter;
         }
 
@@ -793,6 +797,47 @@ float4 PSMain(PSIn input) : SV_TARGET {
         }
     }
 
+    /// <summary>
+    /// Computes canvas bounds that NEVER cover the taskbar and NEVER equal the full monitor rect.
+    /// A borderless WS_POPUP matching the full monitor rect triggers Windows DWM's fullscreen heuristic,
+    /// which demotes Shell_TrayWnd behind the canvas when the desktop is clicked (making taskbar unclickable!).
+    /// </summary>
+    public static (int Left, int Top, int Width, int Height) ComputeSafeCanvasBounds(DesktopHandles h)
+    {
+        int left = h.MonitorLeft;
+        int top = h.MonitorTop;
+        int w = h.ScreenWidth;
+        int height = h.ScreenHeight;
+
+        // Exclude taskbar area (and reserve 2px if taskbar is auto-hidden so rect != full monitor)
+        if (h.TaskbarEdge == Win32.ABE_BOTTOM)
+        {
+            height = Math.Max(240, Math.Min(h.WorkBottom - h.MonitorTop, h.ScreenHeight - 2));
+        }
+        else if (h.TaskbarEdge == Win32.ABE_RIGHT)
+        {
+            w = Math.Max(320, Math.Min(h.WorkRight - h.MonitorLeft, h.ScreenWidth - 2));
+        }
+        else if (h.TaskbarEdge == Win32.ABE_TOP)
+        {
+            int cutTop = Math.Max(h.WorkTop, h.MonitorTop + 2);
+            top = cutTop;
+            height = Math.Max(240, (h.MonitorTop + h.ScreenHeight) - cutTop);
+        }
+        else if (h.TaskbarEdge == Win32.ABE_LEFT)
+        {
+            int cutLeft = Math.Max(h.WorkLeft, h.MonitorLeft + 2);
+            left = cutLeft;
+            w = Math.Max(320, (h.MonitorLeft + h.ScreenWidth) - cutLeft);
+        }
+        else
+        {
+            height = Math.Max(240, Math.Min(h.WorkHeight, h.ScreenHeight - 2));
+        }
+
+        return (left, top, w, height);
+    }
+
     public void Resize(int width, int height, int originLeft = 0, int originTop = 0)
     {
         width = Math.Max(320, width);
@@ -1018,6 +1063,12 @@ float4 PSMain(PSIn input) : SV_TARGET {
 
         if (chosenPage < 0)
         {
+            // Never allocate a 16MB AtlasPage for an oversized sprite that cannot fit even an empty page.
+            if (width + AtlasPage.Pad * 2 > AtlasPage.Size || height + AtlasPage.Pad * 2 > AtlasPage.Size)
+            {
+                sprite.AtlasPage = -1;
+                return sprite;
+            }
             var newPage = new AtlasPage(_device);
             _atlasPages.Add(newPage);
             chosenPage = _atlasPages.Count - 1;

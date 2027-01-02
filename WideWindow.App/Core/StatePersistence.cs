@@ -40,17 +40,22 @@ public static class StatePersistence
     /// </summary>
     public static void SaveOriginalBackupIfMissing(NativeDesktopSnapshot snapshot)
     {
-        try
+        lock (IoLock)
         {
-            if (File.Exists(OriginalBackupPath)) return;
-            Directory.CreateDirectory(Dir);
-            string tmp = OriginalBackupPath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(snapshot, JsonOptions));
-            File.Move(tmp, OriginalBackupPath, overwrite: false);
-        }
-        catch
-        {
-            // Never fail startup or touch existing backup
+            string? tmp = null;
+            try
+            {
+                if (File.Exists(OriginalBackupPath)) return;
+                Directory.CreateDirectory(Dir);
+                tmp = OriginalBackupPath + $".{Environment.ProcessId}.tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(snapshot, JsonOptions));
+                File.Move(tmp, OriginalBackupPath, overwrite: false);
+                tmp = null;
+            }
+            catch
+            {
+                if (tmp != null) { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
+            }
         }
     }
 
@@ -85,27 +90,35 @@ public static class StatePersistence
     {
         lock (IoLock)
         {
+            string? tmp = null;
             try
             {
                 Directory.CreateDirectory(Dir);
-                string tmp = VirtualLayoutPath + $".{Environment.ProcessId}.tmp";
+                tmp = VirtualLayoutPath + $".{Environment.ProcessId}.tmp";
                 File.WriteAllText(tmp, JsonSerializer.Serialize(layout, JsonOptions));
                 File.Move(tmp, VirtualLayoutPath, overwrite: true);
+                tmp = null;
             }
-            catch { }
+            catch
+            {
+                if (tmp != null) { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
+            }
         }
     }
 
     public static VirtualDesktopLayout? LoadVirtualLayout()
     {
-        try
+        lock (IoLock)
         {
-            if (!File.Exists(VirtualLayoutPath)) return null;
-            return JsonSerializer.Deserialize<VirtualDesktopLayout>(File.ReadAllText(VirtualLayoutPath), JsonOptions);
-        }
-        catch
-        {
-            return null;
+            try
+            {
+                if (!File.Exists(VirtualLayoutPath)) return null;
+                return JsonSerializer.Deserialize<VirtualDesktopLayout>(File.ReadAllText(VirtualLayoutPath), JsonOptions);
+            }
+            catch
+            {
+                return null;
+            }
         }
     }
 
@@ -113,27 +126,35 @@ public static class StatePersistence
     {
         lock (IoLock)
         {
+            string? tmp = null;
             try
             {
                 Directory.CreateDirectory(Dir);
-                string tmp = WindowSnapshotPath + $".{Environment.ProcessId}.tmp";
+                tmp = WindowSnapshotPath + $".{Environment.ProcessId}.tmp";
                 File.WriteAllText(tmp, JsonSerializer.Serialize(snapshot, JsonOptions));
                 File.Move(tmp, WindowSnapshotPath, overwrite: true);
+                tmp = null;
             }
-            catch { }
+            catch
+            {
+                if (tmp != null) { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
+            }
         }
     }
 
     public static WindowRecoverySnapshot? LoadWindowSnapshot()
     {
-        try
+        lock (IoLock)
         {
-            if (!File.Exists(WindowSnapshotPath)) return null;
-            return JsonSerializer.Deserialize<WindowRecoverySnapshot>(File.ReadAllText(WindowSnapshotPath), JsonOptions);
-        }
-        catch
-        {
-            return null;
+            try
+            {
+                if (!File.Exists(WindowSnapshotPath)) return null;
+                return JsonSerializer.Deserialize<WindowRecoverySnapshot>(File.ReadAllText(WindowSnapshotPath), JsonOptions);
+            }
+            catch
+            {
+                return null;
+            }
         }
     }
 

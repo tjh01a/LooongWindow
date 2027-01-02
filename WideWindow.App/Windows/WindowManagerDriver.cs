@@ -620,13 +620,20 @@ public sealed class WindowManagerDriver : IDisposable
     {
         long now = Environment.TickCount64;
         int wait = 200;
+        bool hasScheduled = false;
         lock (_timerLock)
         {
             foreach (var item in _scheduled)
             {
+                hasScheduled = true;
                 int ms = (int)(item.DueTick - now);
                 if (ms < wait) wait = ms;
             }
+        }
+        // Sleep indefinitely (0 wakeups) when Mode B is inactive or sleeping and no timers are pending.
+        if ((!_modeBActive || _sleepSuspended) && !hasScheduled && Volatile.Read(ref _hasPendingMove) == 0)
+        {
+            return Timeout.Infinite;
         }
         // Manual window Hz caps: wake just before the scheduled slot (the spin tail handles the sub-ms part).
         if (_modeBActive && Volatile.Read(ref _hasPendingMove) != 0 && _settings.WindowSyncHzLimit > 0)
@@ -746,8 +753,6 @@ public sealed class WindowManagerDriver : IDisposable
 
         var targets = _reuseTargets;
         targets.Clear();
-        var included = _reuseIncluded;
-        included.Clear();
         var ownedList = _reuseOwned;
         ownedList.Clear();
         var ownerTargetMap = _ownerTargetMap;
@@ -792,17 +797,16 @@ public sealed class WindowManagerDriver : IDisposable
             // If target is far offscreen while window is STILL visibly on screen (fast scroll / jump), push it offscreen first, then park.
             bool parkAfterMove = skipOffscreen && isFarOffscreen;
             bool wasParked = w.IsParked;
-            w.IsParked = parkAfterMove;
             if (parkAfterMove) ownerParkedSet.Add(w.Hwnd);
             ownerTargetMap[w.Hwnd] = targetX;
             if (targetX == w.LastAppliedX && !wasParked)
             {
+                w.IsParked = parkAfterMove;
                 skippedUnchanged++;
                 continue;
             }
 
             targets.Add(new WindowMoveItem(w, targetX, w.LastKnownY, parkAfterMove));
-            included.Add(w.Hwnd);
         }
 
         // Pass 2: owned popups follow their owner's exact frame target (rigid horizontal offset).
@@ -827,14 +831,13 @@ public sealed class WindowManagerDriver : IDisposable
 
             bool parkAfterMove = isFar;
             bool wasParked = w.IsParked;
-            w.IsParked = parkAfterMove;
             if (tx == w.LastAppliedX && !wasParked)
             {
+                w.IsParked = parkAfterMove;
                 skippedUnchanged++;
                 continue;
             }
             targets.Add(new WindowMoveItem(w, tx, w.LastKnownY, parkAfterMove));
-            included.Add(w.Hwnd);
         }
 
         string slowestName = "-";
@@ -1570,9 +1573,12 @@ public sealed class WindowManagerDriver : IDisposable
 
         long suppressUntil = Volatile.Read(ref _suppressFocusGlideUntilTick);
         bool isUserInitiated = userInitiatedOverride || IsUserInitiatedFocusSwitch();
-        if (Environment.TickCount64 <= suppressUntil && !isUserInitiated)
+        // Only auto-glide to an off-screen window on explicit user switch (taskbar click or Alt+Tab / Win+Tab).
+        // Closing or minimizing a window on another screen passively shifts focus to an old window on Screen 1;
+        // never jump the user back to Screen 1 on passive focus fallback!
+        if (!isUserInitiated || Environment.TickCount64 <= suppressUntil)
         {
-            DebugLogger.Log("ModeB", $"Suppressed auto focus-glide after close/minimize (fg='{Win32.GetClassNameString(fgHwnd)}').");
+            DebugLogger.Log("ModeB", $"Suppressed passive focus-glide (fg='{Win32.GetClassNameString(fgHwnd)}', userInit={isUserInitiated}).");
             return;
         }
 
@@ -1584,7 +1590,6 @@ public sealed class WindowManagerDriver : IDisposable
     {
         if ((Win32.GetAsyncKeyState(Win32.VK_MENU) & 0x8000) != 0) return true;
         if ((Win32.GetAsyncKeyState(Win32.VK_LWIN) & 0x8000) != 0 || (Win32.GetAsyncKeyState(Win32.VK_RWIN) & 0x8000) != 0) return true;
-        if ((Win32.GetAsyncKeyState(Win32.VK_LBUTTON) & 0x8000) != 0 || (Win32.GetAsyncKeyState(Win32.VK_RBUTTON) & 0x8000) != 0) return true;
 
         if (Win32.GetCursorPos(out var pt))
         {
@@ -1860,7 +1865,7 @@ public sealed class WindowManagerDriver : IDisposable
                             Hwnd = w.Hwnd.ToInt64(),
                             Pid = w.Pid,
                             ClassName = w.ClassName,
-                            Title = w.Title,
+                            Title = string.Empty,
                             OrigX = w.OrigX,
                             OrigY = w.OrigY,
                             Width = w.Width,

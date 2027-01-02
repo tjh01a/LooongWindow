@@ -17,7 +17,17 @@ public static class AutoStartHelper
             var val = key?.GetValue(ValueName) as string;
             if (string.IsNullOrWhiteSpace(val)) return false;
             string? exe = Environment.ProcessPath;
-            return string.IsNullOrEmpty(exe) || val.Contains(exe, StringComparison.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(exe)) return false;
+            string trimmed = val.Trim();
+            if (trimmed.StartsWith('"'))
+            {
+                int endQuote = trimmed.IndexOf('"', 1);
+                string quotedPath = endQuote > 1 ? trimmed[1..endQuote] : trimmed.Trim('"');
+                return string.Equals(quotedPath, exe, StringComparison.OrdinalIgnoreCase);
+            }
+            int spaceIdx = trimmed.IndexOf(' ');
+            string unquotedPath = spaceIdx > 0 ? trimmed[..spaceIdx] : trimmed;
+            return string.Equals(unquotedPath, exe, StringComparison.OrdinalIgnoreCase);
         }
         catch
         {

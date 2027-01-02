@@ -17,15 +17,16 @@ public sealed class VirtualSpaceEngine : IDisposable
     private readonly object _stateLock = new();
     private readonly AutoResetEvent _wakeEvent = new(false);
     private readonly CancellationTokenSource _cts = new();
-    private readonly Thread _renderThread;
+    private readonly Thread? _renderThread;
 
     private readonly double[] _intervalRing = new double[IntervalRingSize];
+#if DEBUG
     private int _intervalWriteIdx;
+#endif
     private int _intervalCount;
     private long _dropCount;
     private double _targetVsyncMs = 1000.0 / 60.0;
     private int _detectedRefreshHz = 60;
-    private double _emaIntervalMs;
 
     private volatile int _screenWidth;
     private volatile int _screenMultiplier;
@@ -106,6 +107,17 @@ public sealed class VirtualSpaceEngine : IDisposable
         }
     }
 
+    public double TargetViewportX
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return NormalizeViewport(_unwrappedTargetX, _screenWidth, _screenMultiplier, _boundaryMode);
+            }
+        }
+    }
+
     public bool IsAnimating => _isAnimating;
 
     public double LastVelocityX
@@ -113,26 +125,30 @@ public sealed class VirtualSpaceEngine : IDisposable
         get { lock (_stateLock) return _velocityX; }
     }
 
-    public VirtualSpaceEngine(int screenWidth, int refreshRateHz, AppSettings settings)
+    public VirtualSpaceEngine(int screenWidth, int refreshRateHz, AppSettings settings, bool externalDriveMode = false)
     {
         _screenWidth = Math.Max(320, screenWidth);
         _detectedRefreshHz = Math.Clamp(refreshRateHz, 30, 1000);
         _targetVsyncMs = 1000.0 / _detectedRefreshHz;
-        _emaIntervalMs = _targetVsyncMs;
         DebugLogger.Telemetry.TargetVsyncMs = _targetVsyncMs;
+        ExternalDriveMode = externalDriveMode;
         ApplySettings(settings);
 
-        _renderThread = new Thread(RenderLoop)
+        if (!externalDriveMode)
         {
-            Name = "LooongWindow.AnimationLoop",
-            IsBackground = true,
-            Priority = ThreadPriority.AboveNormal
-        };
-        _renderThread.Start();
+            _renderThread = new Thread(RenderLoop)
+            {
+                Name = "LooongWindow.AnimationLoop",
+                IsBackground = true,
+                Priority = ThreadPriority.AboveNormal
+            };
+            _renderThread.Start();
+        }
     }
 
     public void ApplySettings(AppSettings settings)
     {
+        bool clamped = false;
         lock (_stateLock)
         {
             _screenMultiplier = Math.Clamp(settings.ScreenMultiplier, 2, 10);
@@ -145,11 +161,14 @@ public sealed class VirtualSpaceEngine : IDisposable
             if (_boundaryMode == BoundaryMode.Bounded)
             {
                 double half = GetBoundedHalfSpan(_screenWidth, _screenMultiplier);
+                double prev = _unwrappedCurrentX;
                 _unwrappedTargetX = Math.Clamp(_unwrappedTargetX, -half, half);
                 _unwrappedCurrentX = Math.Clamp(_unwrappedCurrentX, -half, half);
+                clamped = Math.Abs(_unwrappedCurrentX - prev) > 0.01;
             }
         }
         StateChanged?.Invoke();
+        if (clamped) FrameConductor.Active?.RequestRender();
     }
 
     public void UpdateScreenWidth(int screenWidth, int refreshRateHz = 0)
@@ -161,7 +180,6 @@ public sealed class VirtualSpaceEngine : IDisposable
             {
                 _detectedRefreshHz = Math.Clamp(refreshRateHz, 30, 1000);
                 _targetVsyncMs = 1000.0 / _detectedRefreshHz;
-                _emaIntervalMs = _targetVsyncMs;
                 DebugLogger.Telemetry.TargetVsyncMs = _targetVsyncMs;
             }
         }
@@ -591,7 +609,9 @@ public sealed class VirtualSpaceEngine : IDisposable
         lock (_stateLock)
         {
             Array.Clear(_intervalRing);
+#if DEBUG
             _intervalWriteIdx = 0;
+#endif
             _intervalCount = 0;
             _dropCount = 0;
         }
@@ -600,16 +620,16 @@ public sealed class VirtualSpaceEngine : IDisposable
 
     private void RecordInterval(double ms)
     {
+#if DEBUG
         lock (_stateLock)
         {
             _intervalRing[_intervalWriteIdx] = ms;
             _intervalWriteIdx = (_intervalWriteIdx + 1) % IntervalRingSize;
             if (_intervalCount < IntervalRingSize) _intervalCount++;
-            // Smoothly track actual DWM cadence (handles VRR / laptop 60<->165Hz switches / 60..500Hz monitors)
-            _emaIntervalMs = _emaIntervalMs <= 0.1 ? ms : (_emaIntervalMs * 0.96 + ms * 0.04);
             if (ms > _targetVsyncMs * 2.0) _dropCount++;
         }
         DebugLogger.Telemetry.RecordSparklineSample(ms, DebugLogger.Telemetry.LastWinWorkMs);
+#endif
     }
 
     private void RenderLoop()
@@ -702,8 +722,11 @@ public sealed class VirtualSpaceEngine : IDisposable
         try { _wakeEvent.Set(); } catch { }
 
         // Never dispose sync primitives while the render thread could still be using them.
-        bool exited = false;
-        try { exited = _renderThread.Join(2000); } catch { }
+        bool exited = _renderThread == null;
+        if (_renderThread != null)
+        {
+            try { exited = _renderThread.Join(2000); } catch { }
+        }
         if (exited)
         {
             try { _wakeEvent.Dispose(); } catch { }

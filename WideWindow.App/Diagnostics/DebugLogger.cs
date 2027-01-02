@@ -64,10 +64,15 @@ public sealed class DebugTelemetry
     private readonly float[] _frameIntervals = new float[SparklineSamples];
     private readonly float[] _winWorkHistory = new float[SparklineSamples];
     private int _sparkWriteIdx;
+#if DEBUG
     private long _lastStutterLogTick;
+#endif
 
     public void RecordSparklineSample(double intervalMs, double winWorkMs)
     {
+#if !DEBUG
+        return;
+#else
         lock (_sparkLock)
         {
             _frameIntervals[_sparkWriteIdx] = (float)intervalMs;
@@ -92,6 +97,7 @@ public sealed class DebugTelemetry
                     $"STUTTER dt={intervalMs:F2}ms (target={TargetVsyncMs:F2}ms) | icon={LastIconWorkMs:F2}ms win={winWorkMs:F2}ms (moved={LastWinMovedCount} offskip={LastWinSkippedOffscreen}) slowest={LastWinSlowestName}({LastWinSlowestMs:F2}ms)");
             }
         }
+#endif
     }
 
     public void CopySparkline(float[] intervalsOut, float[] winWorkOut)
@@ -256,11 +262,10 @@ public static class DebugLogger
 #endif
     }
 
+    [System.Diagnostics.Conditional("DEBUG")]
     public static void Log(string category, string message)
     {
-#if !DEBUG
-        return;
-#else
+#if DEBUG
         string line = $"[{DateTime.Now:HH:mm:ss.fff}] [{category}] {message}";
         lock (RecentLock)
         {

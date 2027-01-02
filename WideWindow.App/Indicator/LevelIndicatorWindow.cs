@@ -357,7 +357,9 @@ public sealed class LevelIndicatorWindow : IDisposable
             GrainAmount: (float)Math.Clamp(_settings.IndicatorGrainAmount, 0.0, 0.25),
             ShowHairline: _settings.IndicatorShowHairline,
             ShowCenterNotch: _settings.IndicatorShowCenterNotch,
-            EnableHoverReveal: _settings.IndicatorEnableHoverReveal);
+            EnableHoverReveal: _settings.IndicatorEnableHoverReveal,
+            ShowRulerTicks: _settings.IndicatorShowRulerTicks,
+            RulerScreenCount: Math.Max(2, _settings.ScreenMultiplier));
     }
 
     private void OnHoverPoll(object? _)
@@ -365,7 +367,7 @@ public sealed class LevelIndicatorWindow : IDisposable
         if (_disposed || Interlocked.CompareExchange(ref _hoverPolling, 1, 0) != 0) return;
         try
         {
-            if (!_settings.Enabled || !_settings.EnableBottomIndicator || _sleepDetector.IsSleeping || IsSystemShellFlyoutForeground())
+            if (!_settings.Enabled || !_settings.EnableBottomIndicator || _sleepDetector.IsSleeping)
             {
                 _pointerOnTrack = false;
                 Volatile.Write(ref _hoverEnterTick, 0);
@@ -412,6 +414,20 @@ public sealed class LevelIndicatorWindow : IDisposable
                         }
                     }
                 }
+            }
+
+            // Only query foreground flyout class when bar is visible or cursor is in the bottom hotzone (skips ~99% Win32 calls at idle).
+            if ((inHotzone || inTrackHit || curOp > 0.01f || Volatile.Read(ref _targetOpacity) > 0f) && IsSystemShellFlyoutForeground())
+            {
+                _pointerOnTrack = false;
+                Volatile.Write(ref _hoverEnterTick, 0);
+                if (Volatile.Read(ref _targetOpacity) > 0f)
+                {
+                    Volatile.Write(ref _targetOpacity, 0f);
+                    WakeAnimator();
+                }
+                SetClickThrough(true);
+                return;
             }
 
             bool prevOnTrack = _pointerOnTrack;

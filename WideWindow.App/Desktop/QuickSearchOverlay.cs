@@ -4,25 +4,31 @@ using WideWindow.Interop;
 namespace WideWindow.Desktop;
 
 /// <summary>
-/// Ultra-lightweight native WinForms + Win11 DWM rounded quick-search overlay (ZERO WPF!).
-/// Triggered on the desktop via '/' or 'Ctrl+Space' to jump across all ultrawide screens to any icon.
+/// Ultra-lightweight Win11 Acrylic frosted-glass quick-search overlay (ZERO WPF!).
+/// Pops up at the current mouse cursor position via global hotkey or desktop '/'.
+/// Click / Enter opens directly on the current screen (without jumping back to home screen);
+/// Shift+Enter locates & scrolls to the icon.
 /// </summary>
 internal sealed class QuickSearchOverlay : Form
 {
     public readonly record struct SearchEntry(string Key, string DisplayName, int ScreenNumber);
 
     private readonly IReadOnlyList<SearchEntry> _allEntries;
-    private readonly Action<string, bool> _onSelect; // (key, openImmediately)
+    private readonly Action<string, bool> _onSelect; // (key, locateOnly)
     private readonly TextBox _input;
     private readonly ListBox _list;
     private readonly List<SearchEntry> _filtered = new();
     private readonly Font _inputFont;
     private readonly Font _itemFont;
+    private readonly SolidBrush _selectedBgBrush = new(Color.FromArgb(62, 128, 224));
+    private readonly SolidBrush _normalBgBrush = new(Color.FromArgb(24, 26, 32));
+    private int _hoverIndex = -1;
     private bool _committed;
 
     public QuickSearchOverlay(
         IReadOnlyList<SearchEntry> entries,
-        Rectangle monitorBounds,
+        Rectangle workBounds,
+        Point cursorScreenPt,
         uint dpi,
         Action<string, bool> onSelect)
     {
@@ -30,21 +36,26 @@ internal sealed class QuickSearchOverlay : Form
         _onSelect = onSelect;
 
         float scale = Math.Max(1f, dpi / 96f);
-        int width = (int)Math.Round(460 * scale);
-        int height = (int)Math.Round(340 * scale);
+        int width = (int)Math.Round(420 * scale);
+        int height = (int)Math.Round(320 * scale);
+        int margin = (int)Math.Round(10 * scale);
+
+        int x = Math.Clamp(cursorScreenPt.X - width / 2, workBounds.Left + margin, Math.Max(workBounds.Left + margin, workBounds.Right - width - margin));
+        int y = cursorScreenPt.Y + (int)Math.Round(14 * scale);
+        if (y + height + margin > workBounds.Bottom)
+        {
+            y = Math.Max(workBounds.Top + margin, cursorScreenPt.Y - height - (int)Math.Round(14 * scale));
+        }
 
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
         AutoScaleMode = AutoScaleMode.None;
-        BackColor = Color.FromArgb(30, 32, 38);
+        BackColor = Color.FromArgb(24, 26, 32);
+        Opacity = 0.88;
         Padding = new Padding((int)Math.Round(12 * scale));
-        Bounds = new Rectangle(
-            monitorBounds.Left + (monitorBounds.Width - width) / 2,
-            monitorBounds.Top + (int)Math.Round(monitorBounds.Height * 0.22),
-            width,
-            height);
+        Bounds = new Rectangle(x, y, width, height);
 
         _inputFont = new Font("Microsoft YaHei UI", 13f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
         _itemFont = new Font("Microsoft YaHei UI", 12f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
@@ -53,19 +64,19 @@ internal sealed class QuickSearchOverlay : Form
         {
             Dock = DockStyle.Top,
             BorderStyle = BorderStyle.FixedSingle,
-            BackColor = Color.FromArgb(44, 47, 56),
+            BackColor = Color.FromArgb(38, 42, 52),
             ForeColor = Color.White,
             Font = _inputFont,
             PlaceholderText = Loc.IsEnglish
-                ? "Search desktop icons across all screens... (Enter: Jump, Ctrl+Enter: Open)"
-                : "跨屏搜索桌面图标... (回车跳转，Ctrl+回车直接打开)"
+                ? "Search icons... (Click/Enter: Open here, Shift+Enter: Locate)"
+                : "跨屏搜索图标...（点击/回车原地打开，Shift+回车定位）"
         };
 
         _list = new ListBox
         {
             Dock = DockStyle.Fill,
             BorderStyle = BorderStyle.None,
-            BackColor = Color.FromArgb(30, 32, 38),
+            BackColor = Color.FromArgb(24, 26, 32),
             ForeColor = Color.FromArgb(236, 240, 248),
             Font = _itemFont,
             IntegralHeight = false,
@@ -73,7 +84,26 @@ internal sealed class QuickSearchOverlay : Form
             ItemHeight = (int)Math.Round(30 * scale)
         };
         _list.DrawItem += OnDrawItem;
-        _list.DoubleClick += (_, _) => CommitSelection(openImmediately: true);
+        _list.MouseMove += (_, e) =>
+        {
+            int idx = _list.IndexFromPoint(e.Location);
+            if (idx != _hoverIndex)
+            {
+                _hoverIndex = idx;
+                if (idx >= 0 && idx < _list.Items.Count) _list.SelectedIndex = idx;
+                _list.Invalidate();
+            }
+        };
+        _list.MouseClick += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Left) return;
+            int idx = _list.IndexFromPoint(e.Location);
+            if (idx >= 0 && idx < _filtered.Count)
+            {
+                _list.SelectedIndex = idx;
+                CommitSelection(locateOnly: (ModifierKeys & Keys.Shift) != 0);
+            }
+        };
 
         Controls.Add(_list);
         Controls.Add(new Panel { Dock = DockStyle.Top, Height = (int)Math.Round(8 * scale), BackColor = BackColor });
@@ -94,6 +124,10 @@ internal sealed class QuickSearchOverlay : Form
         Win32.DwmSetWindowAttribute(Handle, Win32.DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
         int round = Win32.DWMWCP_ROUND;
         Win32.DwmSetWindowAttribute(Handle, Win32.DWMWA_WINDOW_CORNER_PREFERENCE, ref round, sizeof(int));
+        var margins = new Win32.MARGINS { cxLeftWidth = -1, cxRightWidth = -1, cyTopHeight = -1, cyBottomHeight = -1 };
+        Win32.DwmExtendFrameIntoClientArea(Handle, ref margins);
+        int acrylic = Win32.DWMSBT_TRANSIENTWINDOW;
+        Win32.DwmSetWindowAttribute(Handle, Win32.DWMWA_SYSTEMBACKDROP_TYPE, ref acrylic, sizeof(int));
     }
 
     protected override void OnShown(EventArgs e)
@@ -117,7 +151,6 @@ internal sealed class QuickSearchOverlay : Form
         }
         else
         {
-            // Prioritize prefix matches before substring matches
             foreach (var item in _allEntries)
             {
                 if (item.DisplayName.StartsWith(q, StringComparison.CurrentCultureIgnoreCase))
@@ -149,7 +182,7 @@ internal sealed class QuickSearchOverlay : Form
         var entry = _filtered[e.Index];
         bool selected = (e.State & DrawItemState.Selected) != 0;
 
-        using var bg = new SolidBrush(selected ? Color.FromArgb(56, 118, 210) : Color.FromArgb(30, 32, 38));
+        var bg = selected ? _selectedBgBrush : _normalBgBrush;
         e.Graphics.FillRectangle(bg, e.Bounds);
 
         string badge = Loc.IsEnglish ? $"Screen {entry.ScreenNumber}" : $"第 {entry.ScreenNumber} 屏";
@@ -209,11 +242,11 @@ internal sealed class QuickSearchOverlay : Form
         {
             e.Handled = true;
             e.SuppressKeyPress = true;
-            CommitSelection(openImmediately: e.Control);
+            CommitSelection(locateOnly: e.Shift);
         }
     }
 
-    private void CommitSelection(bool openImmediately)
+    private void CommitSelection(bool locateOnly)
     {
         if (_committed) return;
         if (_list.SelectedIndex < 0 || _list.SelectedIndex >= _filtered.Count)
@@ -224,7 +257,7 @@ internal sealed class QuickSearchOverlay : Form
         _committed = true;
         string key = _filtered[_list.SelectedIndex].Key;
         CloseSafely();
-        _onSelect(key, openImmediately);
+        _onSelect(key, locateOnly);
     }
 
     private void CloseSafely()
@@ -241,6 +274,8 @@ internal sealed class QuickSearchOverlay : Form
         {
             _inputFont.Dispose();
             _itemFont.Dispose();
+            _selectedBgBrush.Dispose();
+            _normalBgBrush.Dispose();
         }
         base.Dispose(disposing);
     }

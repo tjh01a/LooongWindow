@@ -476,7 +476,7 @@ public sealed class SettingsWindow : Window
         });
         brandText.Children.Add(new TextBlock
         {
-            Text = Loc.T("长长长窗口 · v1.0"),
+            Text = Loc.T("长长长窗口 · v2.0"),
             FontSize = 11.2,
             Foreground = _textSecondary
         });
@@ -922,20 +922,20 @@ public sealed class SettingsWindow : Window
         var panel = new StackPanel();
 
         panel.Children.Add(CreateRowCard(
-            "跨屏极速搜索快捷键",
-            "在桌面按下即可弹出跨屏搜索框（默认 Ctrl+Space；点“清除”置空即禁用）",
+            "跨屏极速搜索快捷键（全局）",
+            "任意界面按下即在鼠标当前位置弹出毛玻璃搜索框（默认 Ctrl+Space；点“清除”置空即禁用）",
             BuildHotkeyRecorder(
                 () => _settings.QuickSearchHotkey,
                 val =>
                 {
                     _settings.QuickSearchHotkey = val;
                     _settings.Save();
-                },
-                allowWin: false)));
+                    _onHotkeyChanged();
+                })));
 
         panel.Children.Add(CreateToggleCard(
             "桌面单按 / 键呼出跨屏搜索",
-            "在桌面直接按 / 键快速打开搜索浮层；关闭后仅响应上方组合键",
+            "在桌面直接按 / 键在鼠标位置弹出搜索浮层；关闭后仅响应上方组合键",
             _settings.EnableSlashQuickSearch,
             val =>
             {
@@ -966,12 +966,39 @@ public sealed class SettingsWindow : Window
             {
                 _settings.ScreenJumpModifierKey = jumpOptions[idx].Val;
                 _settings.Save();
+                _onHotkeyChanged();
             }
         };
         panel.Children.Add(CreateRowCard(
-            "分屏一键直达热键 (1~9 屏)",
-            "在桌面按下修饰键 + 数字 1~9 丝滑飞跃到对应屏幕；选“不使用”即禁用",
+            "分屏一键直达热键 (1~9 屏，全局)",
+            "按下修饰键 + 数字 1~9 丝滑飞跃到对应屏幕；选“不使用”即禁用",
             jumpCombo));
+
+        panel.Children.Add(CreateRowCard(
+            "向左切换一整屏快捷键",
+            "每次向左切换一整块屏幕（默认 Left；单键在桌面生效，设组合键如 Alt+Left 可全局生效；点“清除”禁用）",
+            BuildHotkeyRecorder(
+                () => _settings.ScreenStepLeftHotkey,
+                val =>
+                {
+                    _settings.ScreenStepLeftHotkey = val;
+                    _settings.Save();
+                    _onHotkeyChanged();
+                },
+                allowSingleKey: true)));
+
+        panel.Children.Add(CreateRowCard(
+            "向右切换一整屏快捷键",
+            "每次向右切换一整块屏幕（默认 Right；单键在桌面生效，设组合键如 Alt+Right 可全局生效；点“清除”禁用）",
+            BuildHotkeyRecorder(
+                () => _settings.ScreenStepRightHotkey,
+                val =>
+                {
+                    _settings.ScreenStepRightHotkey = val;
+                    _settings.Save();
+                    _onHotkeyChanged();
+                },
+                allowSingleKey: true)));
 
         panel.Children.Add(CreateRowCard(
             "模式切换快捷键（全局）",
@@ -989,27 +1016,24 @@ public sealed class SettingsWindow : Window
         var guideStack = new StackPanel();
         guideStack.Children.Add(new TextBlock
         {
-            Text = Loc.T("内置桌面快捷键与手势速查"),
+            Text = Loc.T("LooongWindow 专属快捷键与手势速查"),
             FontSize = 14,
             FontWeight = FontWeights.Medium,
             Foreground = _textPrimary,
             Margin = new Thickness(0, 0, 0, 8)
         });
         guideStack.Children.Add(CreateInfoLine("桌面滚轮 / 触控板横滑", "在桌面空白处滚动滚轮或双指横向滑动，丝滑横移超宽虚拟空间"));
-        guideStack.Children.Add(CreateInfoLine("Ctrl + 滚轮", "实时缩放桌面图标大小（也可在空白处右键“查看”切换大/中/小图标）"));
-        guideStack.Children.Add(CreateInfoLine("Ctrl + C / X / V", "复制 / 剪切 / 粘贴文件（粘贴自动落到当前可见屏幕）"));
-        guideStack.Children.Add(CreateInfoLine("Ctrl + A / Esc", "全选桌面图标 / 取消选择与拖拽"));
-        guideStack.Children.Add(CreateInfoLine("F2 / Alt + Enter / F5", "内联重命名 / 打开属性 / 刷新桌面与回收站"));
-        guideStack.Children.Add(CreateInfoLine("Delete / Shift + Delete", "移到回收站 / 永久删除"));
-        guideStack.Children.Add(CreateInfoLine("↑ ↓ ← → / Home / End", "2D 网格方向导航，选中屏幕外图标时自动平滑滚屏跟随"));
-        guideStack.Children.Add(CreateInfoLine("直接打字", "按文件名前缀快速定位图标（连续按同字母循环切换）"));
+        guideStack.Children.Add(CreateInfoLine("修饰键 + 滚轮", "在任意窗口上按住全局辅助触发修饰键（默认 Alt）+ 滚轮横移"));
+        guideStack.Children.Add(CreateInfoLine("左右切屏快捷键", "按上方自定义的单键或组合键（默认 Left / Right），每次精确切换一整屏"));
+        guideStack.Children.Add(CreateInfoLine("跨屏搜索点击 / 回车", "直接在当前屏幕原地打开文件，不跳回主屏（Shift + 回车定位）"));
+        guideStack.Children.Add(CreateInfoLine("底部水平仪双击", "双击轨道平滑跳转至对应屏；双击中央光点回到原点"));
         guideCard.Child = guideStack;
         panel.Children.Add(guideCard);
 
         return panel;
     }
 
-    private UIElement BuildHotkeyRecorder(Func<string> getSpec, Action<string> setSpec, bool allowWin = true)
+    private UIElement BuildHotkeyRecorder(Func<string> getSpec, Action<string> setSpec, bool allowWin = true, bool allowSingleKey = false)
     {
         var row = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = WpfVerticalAlignment.Center };
 
@@ -1033,7 +1057,7 @@ public sealed class SettingsWindow : Window
         box.GotFocus += (_, _) =>
         {
             _capturingHotkey = true;
-            box.Text = Loc.T("请按下组合键...");
+            box.Text = Loc.T(allowSingleKey ? "请按下按键或组合键..." : "请按下组合键...");
             box.BorderBrush = _accentBrush;
         };
         box.LostFocus += (_, _) =>
@@ -1062,7 +1086,7 @@ public sealed class SettingsWindow : Window
             bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
             bool win = allowWin && (Keyboard.Modifiers & ModifierKeys.Windows) != 0;
             var wfKey = (Keys)KeyInterop.VirtualKeyFromKey(key);
-            string formatted = HotkeyHelper.Format(ctrl, alt, shift, win, wfKey);
+            string formatted = HotkeyHelper.Format(ctrl, alt, shift, win, wfKey, allowSingleKey);
             if (!string.IsNullOrEmpty(formatted))
             {
                 setSpec(formatted);
@@ -1097,6 +1121,7 @@ public sealed class SettingsWindow : Window
                 _settings.ScreenMultiplier = (int)Math.Round(v);
                 _settings.Save();
                 _engine.ApplySettings(_settings);
+                _onHotkeyChanged();
                 _driver.RefreshCurrentFrame();
                 if (_windowDriver.IsModeBActive) _windowDriver.ApplyViewport(_engine.CurrentViewportX, forceAll: true);
                 _indicator?.TriggerPreview(1800);
@@ -1568,14 +1593,21 @@ public sealed class SettingsWindow : Window
                         _settings.Save();
                         _indicator?.UpdateGeometry();
                         _indicator?.TriggerPreview(3000);
-                        SelectTab("indicator");
+                        SelectTab("indicator", preserveScroll: true);
                     }, new Thickness(8, 0, 12, 0)),
                     CreateSwitch(_settings.EnableBottomIndicator, val =>
                     {
                         _settings.EnableBottomIndicator = val;
                         _settings.Save();
-                        if (!val) _indicator?.HandleSleepStateChanged(true);
-                        else _indicator?.TriggerPreview(2400);
+                        if (!val)
+                        {
+                            _indicator?.HandleSleepStateChanged(true);
+                        }
+                        else
+                        {
+                            _indicator?.HandleSleepStateChanged(false);
+                            _indicator?.TriggerPreview(2400);
+                        }
                     })
                 }
             });
@@ -1618,7 +1650,7 @@ public sealed class SettingsWindow : Window
             _settings.Save();
             _indicator?.UpdateGeometry();
             _indicator?.TriggerPreview(3200);
-            SelectTab("indicator");
+            SelectTab("indicator", preserveScroll: true);
         }
         styleWrap.Children.Add(CreatePresetChip("★ 开发者推荐", () => ApplyDeveloperLightPreset("indicator")));
         styleWrap.Children.Add(CreatePresetChip("Apple 柔雾打光", () => ApplyOpticalPreset(4.0, 76, 4, 0, 1.0, 1.0, 0.095, true, true, true)));
@@ -1806,6 +1838,12 @@ public sealed class SettingsWindow : Window
             _settings.Save();
             _indicator?.TriggerPreview(2600);
         }));
+        fxStack.Children.Add(CreateInlineToggle("显示底部标尺刻度（按屏分段，中心最高向两侧递减）", _settings.IndicatorShowRulerTicks, v =>
+        {
+            _settings.IndicatorShowRulerTicks = v;
+            _settings.Save();
+            _indicator?.TriggerPreview(2600);
+        }));
         fxStack.Children.Add(CreateInlineToggle("悬停鼠标追光（Fluent Reveal）", _settings.IndicatorEnableHoverReveal, v =>
         {
             _settings.IndicatorEnableHoverReveal = v;
@@ -1976,7 +2014,7 @@ public sealed class SettingsWindow : Window
         });
         hInfo.Children.Add(new TextBlock
         {
-            Text = Loc.T("v1.1.0 · 320Hz 帧锁相 · 解析弹簧阻尼 · 图标与窗口同帧推进"),
+            Text = Loc.T("v2.0.0 · 320Hz 帧锁相 · 解析弹簧阻尼 · 图标与窗口同帧推进"),
             FontSize = 12.5,
             Foreground = _textSecondary,
             Margin = new Thickness(0, 3, 0, 0)
@@ -2019,7 +2057,7 @@ public sealed class SettingsWindow : Window
         var envActions = new StackPanel { Orientation = WpfOrientation.Horizontal };
         envActions.Children.Add(CreateSmallButton("复制环境信息", () =>
         {
-            string env = $"LooongWindow v1.1.0 | OS={Environment.OSVersion} | {h.ScreenWidth}x{h.ScreenHeight}@{h.RefreshRateHz}Hz DPI={h.Dpi} | GPU={t.GpuAdapterName} [{t.GpuVendor}] {t.GpuFeatureLevel} | Mode={_settings.WorkMode}";
+            string env = $"LooongWindow v2.0.0 | OS={Environment.OSVersion} | {h.ScreenWidth}x{h.ScreenHeight}@{h.RefreshRateHz}Hz DPI={h.Dpi} | GPU={t.GpuAdapterName} [{t.GpuVendor}] {t.GpuFeatureLevel} | Mode={_settings.WorkMode}";
             try { System.Windows.Clipboard.SetText(env); } catch { }
         }));
 #if DEBUG
@@ -2255,6 +2293,7 @@ public sealed class SettingsWindow : Window
             if (res == System.Windows.Forms.DialogResult.OK)
             {
                 string hex = $"#{dlg.Color.R:X2}{dlg.Color.G:X2}{dlg.Color.B:X2}";
+                lastValid = hex;
                 box.Text = hex;
                 preview.Background = HexToBrush(hex);
                 onHexChanged(hex);

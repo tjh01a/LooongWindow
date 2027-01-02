@@ -63,6 +63,8 @@ public sealed class AppSettings
     public string QuickSearchHotkey { get; set; } = "Ctrl+Space";
     public bool EnableSlashQuickSearch { get; set; } = true;
     public ScrollModifierKey ScreenJumpModifierKey { get; set; } = ScrollModifierKey.Alt;
+    public string ScreenStepLeftHotkey { get; set; } = "Left";
+    public string ScreenStepRightHotkey { get; set; } = "Right";
 
     // UI language: "zh" (Chinese, default) or "en" (English)
     public string UiLanguage { get; set; } = "zh";
@@ -82,6 +84,7 @@ public sealed class AppSettings
     public double IndicatorGrainAmount { get; set; } = 0.12;       // 0.0..0.25
     public bool IndicatorShowHairline { get; set; } = true;
     public bool IndicatorShowCenterNotch { get; set; } = true;
+    public bool IndicatorShowRulerTicks { get; set; } = true;
     public bool IndicatorEnableHoverReveal { get; set; } = true;
 
     // Screen-edge frosted glass + glow — defaults = developer-recommended look (even cyan-blue vertical light column)
@@ -119,7 +122,6 @@ public sealed class AppSettings
 
     public static AppSettings Load()
     {
-        MigrateLegacyDataIfNeeded();
         try
         {
             if (File.Exists(SettingsPath))
@@ -224,6 +226,15 @@ public sealed class AppSettings
         EdgeGlowGlassAlpha = Math.Clamp(EdgeGlowGlassAlpha, 0.15, 0.9);
         EdgeGlowColorHex ??= string.Empty;
         ModeSwitchHotkey ??= string.Empty;
+        QuickSearchHotkey ??= string.Empty;
+        ScreenStepLeftHotkey ??= string.Empty;
+        ScreenStepRightHotkey ??= string.Empty;
+        if (DesktopIconSizePx != 0) DesktopIconSizePx = Math.Clamp(DesktopIconSizePx, 32, 144);
+        if (!Enum.IsDefined(WorkMode)) WorkMode = WorkMode.ModeB_Ultrawide;
+        if (!Enum.IsDefined(BoundaryMode)) BoundaryMode = BoundaryMode.WrapAround;
+        if (!Enum.IsDefined(GlobalModifierKey)) GlobalModifierKey = ScrollModifierKey.Alt;
+        if (!Enum.IsDefined(ScreenJumpModifierKey)) ScreenJumpModifierKey = ScrollModifierKey.Alt;
+        if (!Enum.IsDefined(IndicatorJumpGesture)) IndicatorJumpGesture = IndicatorJumpGesture.DoubleClick;
         UiLanguage = string.Equals(UiLanguage, "en", StringComparison.OrdinalIgnoreCase) ? "en" : "zh";
     }
 }

@@ -4,7 +4,7 @@ namespace WideWindow.Core;
 
 public static class HotkeyHelper
 {
-    public static bool TryParse(string? spec, out uint modifiers, out uint vk)
+    public static bool TryParse(string? spec, out uint modifiers, out uint vk, bool allowSingleKey = false)
     {
         modifiers = 0;
         vk = 0;
@@ -34,6 +34,7 @@ public static class HotkeyHelper
                     modifiers |= Win32.MOD_WIN;
                     break;
                 default:
+                    if (vk != 0) return false; // Reject multiple primary keys (e.g. "Ctrl+A+B")
                     if (p.Length == 1)
                     {
                         char ch = p[0];
@@ -59,7 +60,9 @@ public static class HotkeyHelper
                         if (vk != 0) break;
                         return false;
                     }
-                    if (!int.TryParse(raw, out _) && Enum.TryParse<Keys>(raw, ignoreCase: true, out var key) && key != Keys.None)
+                    if (!raw.Contains(',') && !int.TryParse(raw, out _) &&
+                        Enum.TryParse<Keys>(raw, ignoreCase: true, out var key) &&
+                        key != Keys.None && (uint)key <= 0xFF)
                     {
                         vk = (uint)key;
                     }
@@ -71,23 +74,21 @@ public static class HotkeyHelper
             }
         }
 
-        // Require at least one modifier key so normal typing is never hijacked
-        return vk != 0 && modifiers != 0;
+        // Require at least one modifier key by default so normal typing is never hijacked
+        return vk != 0 && (allowSingleKey || modifiers != 0);
     }
 
-    public static string Format(bool ctrl, bool alt, bool shift, Keys key) => Format(ctrl, alt, shift, false, key);
-
-    public static string Format(bool ctrl, bool alt, bool shift, bool win, Keys key)
+    public static string Format(bool ctrl, bool alt, bool shift, bool win, Keys key, bool allowSingleKey = false)
     {
         if (key is Keys.None or Keys.ControlKey or Keys.LControlKey or Keys.RControlKey
             or Keys.Menu or Keys.LMenu or Keys.RMenu
-            or Keys.ShiftKey or Keys.LShiftKey or Keys.RShiftKey
+            or Keys.ShiftKey or Keys.RShiftKey or Keys.LShiftKey
             or Keys.LWin or Keys.RWin)
         {
             return string.Empty;
         }
 
-        if (!ctrl && !alt && !shift && !win) return string.Empty;
+        if (!allowSingleKey && !ctrl && !alt && !shift && !win) return string.Empty;
 
         var parts = new List<string>(5);
         if (ctrl) parts.Add("Ctrl");

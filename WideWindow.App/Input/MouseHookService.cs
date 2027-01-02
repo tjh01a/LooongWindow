@@ -17,6 +17,7 @@ public sealed class MouseHookService : IDisposable
 {
     private const uint WmAppReinstallHook = Win32.WM_APP + 31;
     private const uint WmAppStopHookThread = Win32.WM_APP + 32;
+    private const uint WmAppSyncKbHook = Win32.WM_APP + 33;
 
     private readonly Func<DesktopHandles> _handlesProvider;
     private readonly Func<IntPtr> _overlayHwndProvider;
@@ -25,12 +26,16 @@ public sealed class MouseHookService : IDisposable
     private readonly SleepDetector _sleepDetector;
     private readonly AppSettings _settings;
     private readonly Win32.LowLevelMouseProc _hookCallback;
+    private readonly Win32.LowLevelMouseProc _kbHookCallback;
 
     private Thread? _hookThread;
     private int _hookThreadNativeId;
     private readonly ManualResetEventSlim _hookThreadReady = new(false);
     private string? _hookInstallError;
     private IntPtr _hookHandle;
+    private IntPtr _kbHookHandle;
+    private uint _singleStepLeftVk;
+    private uint _singleStepRightVk;
     private volatile bool _disposed;
     private int _disposeSignaled;
 
@@ -42,6 +47,18 @@ public sealed class MouseHookService : IDisposable
     public event Action<int>? ScrollImpulse;
     public event Action? HotzoneWheelTriggered;
     public event Action? MouseButtonDown;
+    public event Action<int>? SingleKeyScreenStep;
+
+    public void UpdateSingleKeyStepHotkeys(uint leftVk, uint rightVk)
+    {
+        Volatile.Write(ref _singleStepLeftVk, leftVk);
+        Volatile.Write(ref _singleStepRightVk, rightVk);
+        int tid = Volatile.Read(ref _hookThreadNativeId);
+        if (tid != 0 && !_disposed)
+        {
+            Win32.PostThreadMessage((uint)tid, WmAppSyncKbHook, IntPtr.Zero, IntPtr.Zero);
+        }
+    }
 
     public MouseHookService(
         Func<DesktopHandles> handlesProvider,
@@ -58,6 +75,7 @@ public sealed class MouseHookService : IDisposable
         _sleepDetector = sleepDetector;
         _settings = settings;
         _hookCallback = HookProc;
+        _kbHookCallback = KeyboardHookProc;
     }
 
     public void Start()
@@ -108,6 +126,11 @@ public sealed class MouseHookService : IDisposable
                 InstallHookNative();
                 continue;
             }
+            if (msg.message == WmAppSyncKbHook)
+            {
+                SyncKeyboardHookNative();
+                continue;
+            }
             if (msg.message == WmAppStopHookThread)
             {
                 UninstallHookNative();
@@ -123,19 +146,37 @@ public sealed class MouseHookService : IDisposable
 
     private void InstallHookNative()
     {
-        if (_hookHandle != IntPtr.Zero) return;
         IntPtr hMod = Win32.GetModuleHandle(null);
 
-        _hookHandle = Win32.SetWindowsHookEx(Win32.WH_MOUSE_LL, _hookCallback, hMod, 0);
         if (_hookHandle == IntPtr.Zero)
         {
-            int err = Marshal.GetLastWin32Error();
-            _hookInstallError = $"Failed to install WH_MOUSE_LL hook, Win32 error {err}.";
-            DebugLogger.Log("Hook", _hookInstallError);
+            _hookHandle = Win32.SetWindowsHookEx(Win32.WH_MOUSE_LL, _hookCallback, hMod, 0);
+            if (_hookHandle == IntPtr.Zero)
+            {
+                int err = Marshal.GetLastWin32Error();
+                _hookInstallError = $"Failed to install WH_MOUSE_LL hook, Win32 error {err}.";
+                DebugLogger.Log("Hook", _hookInstallError);
+            }
+            else
+            {
+                DebugLogger.Log("Hook", $"WH_MOUSE_LL installed on dedicated pump thread (tid={_hookThreadNativeId}, handle=0x{_hookHandle.ToInt64():X})");
+            }
         }
-        else
+
+        SyncKeyboardHookNative();
+    }
+
+    private void SyncKeyboardHookNative()
+    {
+        bool needKb = Volatile.Read(ref _singleStepLeftVk) != 0 || Volatile.Read(ref _singleStepRightVk) != 0;
+        if (needKb && _kbHookHandle == IntPtr.Zero)
         {
-            DebugLogger.Log("Hook", $"WH_MOUSE_LL installed on dedicated pump thread (tid={_hookThreadNativeId}, handle=0x{_hookHandle.ToInt64():X})");
+            _kbHookHandle = Win32.SetWindowsHookEx(Win32.WH_KEYBOARD_LL, _kbHookCallback, Win32.GetModuleHandle(null), 0);
+        }
+        else if (!needKb && _kbHookHandle != IntPtr.Zero)
+        {
+            try { Win32.UnhookWindowsHookEx(_kbHookHandle); } catch { }
+            _kbHookHandle = IntPtr.Zero;
         }
     }
 
@@ -146,6 +187,64 @@ public sealed class MouseHookService : IDisposable
             try { Win32.UnhookWindowsHookEx(_hookHandle); } catch { }
             _hookHandle = IntPtr.Zero;
         }
+        if (_kbHookHandle != IntPtr.Zero)
+        {
+            try { Win32.UnhookWindowsHookEx(_kbHookHandle); } catch { }
+            _kbHookHandle = IntPtr.Zero;
+        }
+    }
+
+    private IntPtr KeyboardHookProc(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        try
+        {
+            if (nCode >= 0 && (uint)wParam == Win32.WM_KEYDOWN && _settings.Enabled && !_sleepDetector.IsSleeping)
+            {
+                uint leftVk = Volatile.Read(ref _singleStepLeftVk);
+                uint rightVk = Volatile.Read(ref _singleStepRightVk);
+                if (leftVk != 0 || rightVk != 0)
+                {
+                    uint vk = (uint)Marshal.ReadInt32(lParam);
+                    int delta = (leftVk != 0 && vk == leftVk) ? -1 : (rightVk != 0 && vk == rightVk) ? 1 : 0;
+                    if (delta != 0 &&
+                        !IsKeyDown(Win32.VK_CONTROL) &&
+                        !IsKeyDown(Win32.VK_MENU) &&
+                        !IsKeyDown(Win32.VK_SHIFT) &&
+                        !IsKeyDown(Win32.VK_LWIN) &&
+                        !IsKeyDown(Win32.VK_RWIN) &&
+                        IsDesktopOrShellForeground())
+                    {
+                        var handler = SingleKeyScreenStep;
+                        if (handler != null)
+                        {
+                            ThreadPool.QueueUserWorkItem(state =>
+                            {
+                                try { ((Action<int>)state!)(delta); } catch { }
+                            }, handler);
+                        }
+                        return (IntPtr)1;
+                    }
+                }
+            }
+        }
+        catch { }
+
+        return Win32.CallNextHookEx(_kbHookHandle, nCode, wParam, lParam);
+    }
+
+    private bool IsDesktopOrShellForeground()
+    {
+        IntPtr fg = Win32.GetForegroundWindow();
+        if (fg == IntPtr.Zero) return true;
+
+        IntPtr overlay = _overlayHwndProvider();
+        if (overlay != IntPtr.Zero && fg == overlay) return true;
+
+        var h = _handlesProvider();
+        if (fg == h.Progman || fg == h.DefView || fg == h.ListView) return true;
+
+        string cls = Win32.GetClassNameString(fg);
+        return cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "SHELLDLL_DefView";
     }
 
     private IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam)

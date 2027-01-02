@@ -46,7 +46,7 @@
   - Full keyboard shortcuts: `Ctrl+C` / `Ctrl+X` / `Ctrl+V`, `Ctrl+A`, `Delete` / `Shift+Delete`, `F2` inline rename, `Alt+Enter` properties, `F5` refresh, `Arrow` / `Home` / `End` grid navigation, **type-ahead prefix search**, and `Ctrl+Wheel` icon zoom.
   - Newly added/renamed icons automatically draw the native Windows shortcut overlay badge, system icon title font (`SPI_GETICONTITLELOGFONT`), and a 5×5 Gaussian drop shadow.
 - **Bottom spirit-level indicator & edge frosted glow**:
-  - Shows your live viewport position at the bottom edge with double/single-click jump and return-to-origin.
+  - Shows your live viewport position at the bottom edge with optional per-screen ruler ticks (tallest at center, tapering outward), double/single-click jump, and return-to-origin.
   - Subtle side glow during scrolling with customizable color, width, intensity, and attack/release timings.
 - **Smart auto-sleep & multi-monitor / DPI support**:
   - Automatically sleeps for fullscreen games, videos, or maximized windows.
@@ -59,14 +59,15 @@
 
 ### Requirements
 - Windows 10 19041+ / Windows 11 (x64)
-- Download `LooongWindow-v1.1.0-win-x64-portable.zip` (~7 MB, requires [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)) or `LooongWindow-v1.1.0-win-x64-standalone.zip` (self-contained single-file, no runtime needed), extract, and run `LooongWindow.exe`. Release builds strip all developer debug tools for minimal footprint.
+- Download `LooongWindow-v2.0.0-win-x64-portable.zip` (~7.3 MB, requires [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)) or `LooongWindow-v2.0.0-win-x64-standalone.zip` (self-contained single-file, no runtime needed), extract, and run `LooongWindow.exe`. Release builds strip all developer debug tools and compile out debug logging for minimal footprint.
 
 ### Controls
 | Action | Description |
 | --- | --- |
 | **Mouse wheel on desktop / Touchpad horizontal swipe** | Smoothly scroll the ultrawide workspace horizontally |
 | **`Alt` + Wheel anywhere** | Global horizontal scroll (configurable to `Ctrl` / `Shift` / Off) |
-| **`/` or `Ctrl+Space`** | Cross-screen quick icon search (customizable or clearable in Settings -> Shortcuts) |
+| **`/` or `Ctrl+Space`** | Open Acrylic cross-screen search at cursor and open items in place without jumping home (customizable or clearable) |
+| **`←` / `→` (customizable single key or combo)** | Step exactly one full screen left/right (single key on desktop; set a combo for global use) |
 | **`Alt + 1–9`** | Glide directly to screen 1–9 (customizable modifier or disable in Settings -> Shortcuts) |
 | **`Ctrl` + Wheel** | Zoom desktop icon size live |
 | **Double-click bottom indicator** | Glide-jump to position / double-click center to return to origin |

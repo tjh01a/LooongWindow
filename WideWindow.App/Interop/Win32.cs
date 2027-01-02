@@ -186,6 +186,7 @@ internal static class Win32
     // SetWindowPos special insert-after handles
     public static readonly IntPtr HWND_TOP = IntPtr.Zero;
     public static readonly IntPtr HWND_BOTTOM = new(1);
+    public static readonly IntPtr HWND_NOTOPMOST = new(-2);
 
     // Process access & VirtualAlloc
     public const uint PROCESS_VM_OPERATION = 0x0008;
@@ -197,6 +198,7 @@ internal static class Win32
     public const uint PAGE_READWRITE = 0x04;
 
     // Hooks
+    public const int WH_KEYBOARD_LL = 13;
     public const int WH_MOUSE_LL = 14;
 
     // Virtual keys

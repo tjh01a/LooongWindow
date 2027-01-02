@@ -23,7 +23,9 @@ public readonly record struct IndicatorVisualStyle(
     bool EnableHoverReveal,
     int Orientation = 0,   // 0 = horizontal bottom bar, 1 = vertical left edge, 2 = vertical right edge
     float VeilBoost = 1f,      // scales the full-length glass veil + hairline (1 = bottom bar default)
-    bool UniformAlongTrack = false); // true = even light along the whole track (no spotlight bead)
+    bool UniformAlongTrack = false, // true = even light along the whole track (no spotlight bead)
+    bool ShowRulerTicks = false,    // true = decorative per-screen ruler ticks tallest at center, tapering outward
+    int RulerScreenCount = 4);
 
 /// <summary>
 /// Full-width Apple/Fluent-inspired "under-glass flashlight" horizon light renderer
@@ -120,6 +122,7 @@ float4 PSMain(PSIn input) : SV_TARGET {
     bool showHairline = (flags & 1) != 0;
     bool showNotch    = (flags & 2) != 0;
     bool showReveal   = (flags & 4) != 0;
+    bool showRuler    = (flags & 8) != 0;
 
     float2 px = input.pos.xy;
     float barLeft = uBarRect.x;
@@ -223,6 +226,24 @@ float4 PSMain(PSIn input) : SV_TARGET {
         notchA = notchX * notchY * (0.28 + 0.62 * uCenterGlow);
     }
 
+    // Optional decorative ruler ticks (one major tick per screen, tallest at center, tapering toward both sides)
+    float rulerA = 0.0;
+    if (showRuler && orient == 0 && uOrientPad.w >= 2.0) {
+        float segs = max(2.0, round(uOrientPad.w));
+        // Place symmetric ticks at offsets k / segs around u = 0.5 (plus subtle half-step ticks)
+        float relU = (u - 0.5) * segs;
+        float majorFrac = abs(relU - round(relU));
+        float majorPx = (majorFrac / segs) * barW;
+        float distFromCenter = saturate(abs(u - 0.5) * 2.0); // 0 at center, 1 at far edges
+        float taper = lerp(1.0, 0.24, pow(distFromCenter, 0.85));
+        float tickH = (11.5 * taper + 4.0 * uHoverBoost * taper) * uDpi;
+        float majorX = exp(-(majorPx * majorPx) / (1.35 * uDpi * uDpi));
+        float majorY = exp(-upClamped / max(1.0, tickH)) * bottomEdgeFade * topZeroFade;
+        // Slightly boost tick nearest the moving light bead
+        float nearBead = exp(-(du * du) / (2.0 * 0.07 * 0.07));
+        rulerA = majorX * majorY * (0.16 + 0.34 * taper + 0.28 * nearBead + 0.14 * uHoverBoost);
+    }
+
     // Optional Fluent cursor Reveal light kiss while hovering
     float hoverLight = 0.0;
     if (showReveal && uHoverBoost > 0.01) {
@@ -253,6 +274,12 @@ float4 PSMain(PSIn input) : SV_TARGET {
     if (notchA > 0.001) {
         rgb += pearlWhite * notchA * 0.85;
         a = saturate(a + notchA * 0.65 * (1.0 - a));
+    }
+
+    if (rulerA > 0.001) {
+        float3 rulerCol = lerp(uBeamColor, pearlWhite, 0.62);
+        rgb += rulerCol * rulerA * 0.90;
+        a = saturate(a + rulerA * 0.72 * (1.0 - a));
     }
     if (hoverLight > 0.001) {
         rgb += pearlWhite * hoverLight;
@@ -540,7 +567,8 @@ float4 PSMain(PSIn input) : SV_TARGET {
                 {
                     int flags = (style.ShowHairline ? 1 : 0) |
                                 (style.ShowCenterNotch ? 2 : 0) |
-                                (style.EnableHoverReveal ? 4 : 0);
+                                (style.EnableHoverReveal ? 4 : 0) |
+                                (style.ShowRulerTicks ? 8 : 0);
 
                     var constants = new IndicatorConstants
                     {
@@ -560,7 +588,7 @@ float4 PSMain(PSIn input) : SV_TARGET {
                         GrainAmount = style.GrainAmount,
                         CenterColor = style.CenterColor,
                         Flags = flags,
-                        OrientPad = new Vector4(style.Orientation, style.VeilBoost, style.UniformAlongTrack ? 1f : 0f, 0f)
+                        OrientPad = new Vector4(style.Orientation, style.VeilBoost, style.UniformAlongTrack ? 1f : 0f, style.RulerScreenCount)
                     };
 
                     _context.UpdateSubresource(in constants, _cb);

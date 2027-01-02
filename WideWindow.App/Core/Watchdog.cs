@@ -55,6 +55,12 @@ public static class Watchdog
             }
         }
         catch { }
+        finally
+        {
+            try { watchdogProcess?.Dispose(); } catch { }
+            try { _stopEvent?.Dispose(); } catch { }
+            _stopEvent = null;
+        }
     }
 
     public static void Run(int mainPid)
@@ -69,6 +75,8 @@ public static class Watchdog
 
             try { main = Process.GetProcessById(mainPid); }
             catch (ArgumentException) { main = null; } // Already exited before we could open a handle
+            catch (InvalidOperationException) { main = null; }
+            catch (System.ComponentModel.Win32Exception) { main = null; }
 
             if (main == null)
             {

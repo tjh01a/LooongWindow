@@ -38,8 +38,8 @@ public static class Loc
 
         foreach (var (rx, eval) in DynamicRules)
         {
-            if (rx.IsMatch(text))
-                return rx.Replace(text, m => eval(m));
+            var m = rx.Match(text);
+            if (m.Success) return eval(m);
         }
 
         return text;
@@ -74,7 +74,7 @@ public static class Loc
     {
         // Window & navigation
         ["LooongWindow — 设置"] = "LooongWindow — Settings",
-        ["长长长窗口 · v1.0"] = "Ultrawide Desktop · v1.0",
+        ["长长长窗口 · v2.0"] = "Ultrawide Desktop · v2.0",
         ["常规与模式"] = "General & Mode",
         ["空间与手感"] = "Space & Feel",
         ["底部水平仪"] = "Bottom Indicator",
@@ -112,7 +112,6 @@ public static class Loc
         // Space & feel page
         ["虚拟空间总宽度（标准屏倍率）"] = "Virtual Space Width (Screen Multiplier)",
         ["以当前物理屏幕宽度 W 为单位拼接扩展（默认 4W）"] = "Extends in multiples of one physical screen width W (default 4W)",
-        ["以当前物理屏幕宽度 W 为单位拼接扩展（默认 3W）"] = "Extends in multiples of one physical screen width W (4W default)",
         ["空间边界模式"] = "Boundary Mode",
         ["首尾循环环绕 (360°)"] = "Loop Around (360° Wrap)",
         ["有限边界 (尽头停止)"] = "Bounded (Stop at Ends)",
@@ -246,8 +245,7 @@ public static class Loc
         ["立即复原"] = "Restore Now",
 
         // About & promo card
-        ["v1.0.0 · 320Hz 帧锁相 · 解析弹簧阻尼 · 图标与窗口同帧推进"] = "v1.0.0 · 320Hz Frame-locked · Analytic Spring · Icons & Windows in Sync",
-        ["v1.1.0 · 320Hz 帧锁相 · 解析弹簧阻尼 · 图标与窗口同帧推进"] = "v1.1.0 · 320Hz Frame-locked · Analytic Spring · Icons & Windows in Sync",
+        ["v2.0.0 · 320Hz 帧锁相 · 解析弹簧阻尼 · 图标与窗口同帧推进"] = "v2.0.0 · 320Hz Frame-locked · Analytic Spring · Icons & Windows in Sync",
         ["软件信息与显示环境"] = "App Info & Display Environment",
         ["环境信息与反馈"] = "Environment Info & Feedback",
         ["复制当前系统与显示环境，方便在 GitHub 提交 Issue"] = "Copy system and display info for GitHub issue reports",
@@ -255,36 +253,38 @@ public static class Loc
         // Shortcuts page
         ["快捷键"] = "Shortcuts",
         ["快捷键与手势"] = "Shortcuts & Gestures",
-        ["自定义或清空禁用热键，并查看全部桌面快捷键说明"] = "Customize or clear hotkeys to disable them, and view built-in desktop shortcuts",
-        ["跨屏极速搜索快捷键"] = "Quick Search Hotkey",
-        ["在桌面按下即可弹出跨屏搜索框（默认 Ctrl+Space；点“清除”置空即禁用）"] = "Press on desktop to open cross-screen icon search (default Ctrl+Space; click Clear to disable)",
+        ["自定义或清空禁用热键，并查看全部桌面快捷键说明"] = "Customize or clear hotkeys to disable them, and view LooongWindow shortcuts",
+        ["跨屏极速搜索快捷键（全局）"] = "Quick Search Hotkey (Global)",
+        ["任意界面按下即在鼠标当前位置弹出毛玻璃搜索框（默认 Ctrl+Space；点“清除”置空即禁用）"] = "Open Acrylic search at cursor from anywhere (default Ctrl+Space; click Clear to disable)",
         ["桌面单按 / 键呼出跨屏搜索"] = "Press / on Desktop for Quick Search",
-        ["在桌面直接按 / 键快速打开搜索浮层；关闭后仅响应上方组合键"] = "Press '/' directly on desktop to open search; turn off to use only the combo above",
-        ["分屏一键直达热键 (1~9 屏)"] = "Screen Jump Hotkey (Screens 1–9)",
-        ["在桌面按下修饰键 + 数字 1~9 丝滑飞跃到对应屏幕；选“不使用”即禁用"] = "Hold modifier + 1–9 on desktop to glide directly to that screen; choose Disabled to turn off",
+        ["在桌面直接按 / 键在鼠标位置弹出搜索浮层；关闭后仅响应上方组合键"] = "Press '/' on desktop to open search at cursor; turn off to use only the combo above",
+        ["分屏一键直达热键 (1~9 屏，全局)"] = "Screen Jump Hotkey (1–9, Global)",
+        ["按下修饰键 + 数字 1~9 丝滑飞跃到对应屏幕；选“不使用”即禁用"] = "Press modifier + 1–9 from anywhere to glide to that screen; choose Disabled to turn off",
         ["Alt + 1~9（默认）"] = "Alt + 1–9 (Default)",
         ["Ctrl + 1~9"] = "Ctrl + 1–9",
         ["Shift + 1~9"] = "Shift + 1–9",
         ["不使用（禁用）"] = "Disabled",
+        ["请按下按键或组合键..."] = "Press key or shortcut...",
+        ["向左切换一整屏快捷键"] = "Step Left One Screen Hotkey",
+        ["每次向左切换一整块屏幕（默认 Left；单键在桌面生效，设组合键如 Alt+Left 可全局生效；点“清除”禁用）"] = "Step one full screen left (default Left; single key on desktop, combo like Alt+Left works globally; Clear to disable)",
+        ["向右切换一整屏快捷键"] = "Step Right One Screen Hotkey",
+        ["每次向右切换一整块屏幕（默认 Right；单键在桌面生效，设组合键如 Alt+Right 可全局生效；点“清除”禁用）"] = "Step one full screen right (default Right; single key on desktop, combo like Alt+Right works globally; Clear to disable)",
+        ["左右切屏快捷键"] = "Left / Right Screen Step",
+        ["按上方自定义的单键或组合键（默认 Left / Right），每次精确切换一整屏"] = "Press your custom single key or combo (default Left / Right) to step one full screen",
         ["模式切换快捷键（全局）"] = "Mode Switch Hotkey (Global)",
         ["任意界面一键切换模式 A / B（默认未绑定；点“清除”置空即禁用）"] = "Toggle Mode A / B from anywhere (unbound by default; click Clear to disable)",
-        ["内置桌面快捷键与手势速查"] = "Built-in Desktop Shortcuts & Gestures",
+        ["LooongWindow 专属快捷键与手势速查"] = "LooongWindow Shortcuts & Gestures",
         ["桌面滚轮 / 触控板横滑"] = "Desktop Wheel / Touchpad",
         ["在桌面空白处滚动滚轮或双指横向滑动，丝滑横移超宽虚拟空间"] = "Scroll on empty desktop or two-finger swipe horizontally to glide across screens",
-        ["Ctrl + 滚轮"] = "Ctrl + Wheel",
-        ["实时缩放桌面图标大小（也可在空白处右键“查看”切换大/中/小图标）"] = "Zoom desktop icon size live (or right-click View -> Large/Medium/Small)",
-        ["Ctrl + C / X / V"] = "Ctrl + C / X / V",
-        ["复制 / 剪切 / 粘贴文件（粘贴自动落到当前可见屏幕）"] = "Copy / Cut / Paste files (pasted items land on the current screen)",
-        ["Ctrl + A / Esc"] = "Ctrl + A / Esc",
-        ["全选桌面图标 / 取消选择与拖拽"] = "Select all icons / clear selection or cancel drag",
-        ["F2 / Alt + Enter / F5"] = "F2 / Alt + Enter / F5",
-        ["内联重命名 / 打开属性 / 刷新桌面与回收站"] = "Inline rename / Properties / Refresh desktop & Recycle Bin",
-        ["Delete / Shift + Delete"] = "Delete / Shift + Delete",
-        ["移到回收站 / 永久删除"] = "Move to Recycle Bin / Permanently delete",
-        ["↑ ↓ ← → / Home / End"] = "Arrows / Home / End",
-        ["2D 网格方向导航，选中屏幕外图标时自动平滑滚屏跟随"] = "2D grid navigation with automatic smooth scrolling to off-screen icons",
-        ["直接打字"] = "Type to Jump",
-        ["按文件名前缀快速定位图标（连续按同字母循环切换）"] = "Jump to icons by filename prefix (repeat same key to cycle matches)",
+        ["修饰键 + 滚轮"] = "Modifier + Wheel",
+        ["在任意窗口上按住全局辅助触发修饰键（默认 Alt）+ 滚轮横移"] = "Hold global modifier (default Alt) + scroll wheel over any window",
+        ["← / → 或 Alt + ← / →"] = "← / → or Alt + ← / →",
+        ["每次精确向左或向右切换一整块屏幕宽度"] = "Step exactly one full screen width left or right",
+        ["跨屏搜索点击 / 回车"] = "Quick Search Click / Enter",
+        ["直接在当前屏幕原地打开文件，不跳回主屏（Shift + 回车定位）"] = "Open item directly on current screen without jumping home (Shift + Enter locates)",
+        ["底部水平仪双击"] = "Double-Click Bottom Bar",
+        ["双击轨道平滑跳转至对应屏；双击中央光点回到原点"] = "Glide-jump to clicked screen; double-click center to return to origin",
+        ["显示底部标尺刻度（按屏分段，中心最高向两侧递减）"] = "Show Bottom Ruler Ticks (per-screen, tallest at center, tapering outward)",
         ["开源免费 · MIT"] = "Free & Open Source · MIT",
         ["喜欢长长长窗口？欢迎来 GitHub 点颗 Star 支持！"] = "Enjoy LooongWindow? Give us a Star on GitHub!",
         ["★ 项目页"] = "★ Project Page",

@@ -26,7 +26,6 @@ public sealed class FrameConductor : IDisposable
     private readonly VirtualSpaceEngine _engine;
     private readonly DesktopIconDriver _driver;
     private readonly WindowManagerDriver _windowDriver;
-    private readonly AppSettings _settings;
 
     private readonly AutoResetEvent _wake = new(false);
     private readonly Thread _thread;
@@ -39,12 +38,11 @@ public sealed class FrameConductor : IDisposable
     public long FramesDrawn => Interlocked.Read(ref _framesDrawn);
     public long ModeBDispatchCount => Interlocked.Read(ref _modeBDispatchCount);
 
-    public FrameConductor(VirtualSpaceEngine engine, DesktopIconDriver driver, WindowManagerDriver windowDriver, AppSettings settings)
+    public FrameConductor(VirtualSpaceEngine engine, DesktopIconDriver driver, WindowManagerDriver windowDriver)
     {
         _engine = engine;
         _driver = driver;
         _windowDriver = windowDriver;
-        _settings = settings;
         _thread = new Thread(Loop)
         {
             Name = "LooongWindow.FrameConductor",
@@ -94,7 +92,7 @@ public sealed class FrameConductor : IDisposable
                 // Align to next display VBlank (measured ~3.125ms p50 on 320Hz panel).
                 // Guard against DWM unavailable (session lock / RDP / display switch) so we never spin at 100% CPU.
                 long flushT0 = Stopwatch.GetTimestamp();
-                int flushHr = DwmFlush();
+                int flushHr = Win32.DwmFlush();
                 DebugLogger.Telemetry.LastDwmFlushMs = Stopwatch.GetElapsedTime(flushT0).TotalMilliseconds;
                 if (flushHr != 0)
                 {
@@ -110,7 +108,7 @@ public sealed class FrameConductor : IDisposable
 
                 double vp = _engine.AdvanceExternal(dt, out bool settledNow);
                 bool stillAnimating = _engine.IsAnimating;
-                bool uiDirtyNow = Interlocked.Exchange(ref _uiDirty, 0) != 0;
+                Interlocked.Exchange(ref _uiDirty, 0);
 
                 if (animating && !firstFrameAfterIdle)
                 {
@@ -121,11 +119,11 @@ public sealed class FrameConductor : IDisposable
                 {
                     // Final frame: push exact settled viewport to windows (with snapshot save) and draw crisp snapped icons.
                     if (_windowDriver.IsModeBActive) _windowDriver.OnAnimationSettled(vp);
-                    RenderOnConductor(vp, crisp: true);
+                    RenderOnConductor(vp);
                     _engine.RaiseFrameTickExternal(vp);
                     _engine.RaiseAnimationSettledExternal(vp);
                 }
-                else if (animating && _windowDriver.IsModeBActive)
+                else if (animating && stillAnimating && _windowDriver.IsModeBActive)
                 {
                     // Icons render on EVERY VBlank frame (full display refresh, up to 320Hz).
                     // Windows are pushed to the dedicated mover thread on EVERY VBlank too (latest-wins coalescing).
@@ -134,13 +132,13 @@ public sealed class FrameConductor : IDisposable
                     {
                         Interlocked.Increment(ref _modeBDispatchCount);
                     }
-                    RenderOnConductor(vp, crisp: true);
+                    RenderOnConductor(vp);
                     _engine.RaiseFrameTickExternal(vp);
                 }
                 else
                 {
                     // Mode A motion OR idle UI-dirty redraw (hover/marquee/drag/recapture).
-                    RenderOnConductor(vp, crisp: true);
+                    RenderOnConductor(vp);
                     if (animating || stillAnimating)
                     {
                         _engine.RaiseFrameTickExternal(vp);
@@ -167,10 +165,8 @@ public sealed class FrameConductor : IDisposable
         }
     }
 
-    private void RenderOnConductor(double vp, bool crisp)
+    private void RenderOnConductor(double vp)
     {
-        var gpu = _driver.GpuRenderer;
-        if (gpu != null) gpu.PixelSnapPointSample = crisp;
         _driver.ApplyViewport(vp);
         Interlocked.Increment(ref _framesDrawn);
     }
@@ -189,7 +185,4 @@ public sealed class FrameConductor : IDisposable
             try { _wake.Dispose(); } catch { }
         }
     }
-
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmFlush();
 }

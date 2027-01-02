@@ -19,6 +19,10 @@ namespace WideWindow.Tray;
 public sealed class TrayHost : ApplicationContext
 {
     private const int ModeSwitchHotkeyId = 9001;
+    private const int QuickSearchHotkeyId = 9002;
+    private const int ScreenJumpHotkeyBase = 9010; // 9010..9018 -> Screens 1..9
+    private const int ScreenStepLeftHotkeyId = 9020;
+    private const int ScreenStepRightHotkeyId = 9021;
 
     private sealed class SystemMessageWindow : NativeWindow, IDisposable
     {
@@ -27,13 +31,13 @@ public sealed class TrayHost : ApplicationContext
         private readonly Action<string> _onSafeModeReset;
         private readonly Action<string> _onSystemChanged;
         private readonly Action _onThemeChanged;
-        private readonly Action _onHotkeyPressed;
+        private readonly Action<int> _onHotkeyId;
         private readonly Action _onSessionLock;
         private readonly Action _onSessionUnlock;
         private readonly Action _onPowerResume;
         private readonly uint _taskbarCreatedMsg;
         private bool _wtsRegistered;
-        private bool _hotkeyRegistered;
+        private readonly List<int> _registeredHotkeys = new();
 
         public SystemMessageWindow(
             Action onShutdown,
@@ -41,7 +45,7 @@ public sealed class TrayHost : ApplicationContext
             Action<string> onSafeModeReset,
             Action<string> onSystemChanged,
             Action onThemeChanged,
-            Action onHotkeyPressed,
+            Action<int> onHotkeyId,
             Action onSessionLock,
             Action onSessionUnlock,
             Action onPowerResume)
@@ -51,7 +55,7 @@ public sealed class TrayHost : ApplicationContext
             _onSafeModeReset = onSafeModeReset;
             _onSystemChanged = onSystemChanged;
             _onThemeChanged = onThemeChanged;
-            _onHotkeyPressed = onHotkeyPressed;
+            _onHotkeyId = onHotkeyId;
             _onSessionLock = onSessionLock;
             _onSessionUnlock = onSessionUnlock;
             _onPowerResume = onPowerResume;
@@ -63,21 +67,62 @@ public sealed class TrayHost : ApplicationContext
             }
         }
 
-        public void UpdateGlobalHotkey(string? spec)
+        private void ClearAllHotkeys()
         {
             if (Handle == IntPtr.Zero) return;
-            if (_hotkeyRegistered)
+            foreach (int id in _registeredHotkeys)
             {
-                Win32.UnregisterHotKey(Handle, ModeSwitchHotkeyId);
-                _hotkeyRegistered = false;
+                Win32.UnregisterHotKey(Handle, id);
+            }
+            _registeredHotkeys.Clear();
+        }
+
+        private void TryRegister(int id, uint mods, uint vk)
+        {
+            if (Win32.RegisterHotKey(Handle, id, mods | Win32.MOD_NOREPEAT, vk))
+            {
+                _registeredHotkeys.Add(id);
+            }
+        }
+
+        public void UpdateAllGlobalHotkeys(AppSettings settings)
+        {
+            if (Handle == IntPtr.Zero) return;
+            ClearAllHotkeys();
+
+            if (HotkeyHelper.TryParse(settings.ModeSwitchHotkey, out uint mMods, out uint mVk))
+            {
+                TryRegister(ModeSwitchHotkeyId, mMods, mVk);
             }
 
-            if (HotkeyHelper.TryParse(spec, out uint mods, out uint vk))
+            if (HotkeyHelper.TryParse(settings.QuickSearchHotkey, out uint qMods, out uint qVk))
             {
-                _hotkeyRegistered = Win32.RegisterHotKey(Handle, ModeSwitchHotkeyId, mods | Win32.MOD_NOREPEAT, vk);
-                DebugLogger.Log("Hotkey", _hotkeyRegistered
-                    ? $"Registered global hotkey: {spec}"
-                    : $"Failed to register hotkey (in use?): {spec}");
+                TryRegister(QuickSearchHotkeyId, qMods, qVk);
+            }
+
+            uint jumpMod = settings.ScreenJumpModifierKey switch
+            {
+                ScrollModifierKey.Alt => Win32.MOD_ALT,
+                ScrollModifierKey.Ctrl => Win32.MOD_CONTROL,
+                ScrollModifierKey.Shift => Win32.MOD_SHIFT,
+                _ => 0u
+            };
+            if (jumpMod != 0)
+            {
+                int count = Math.Clamp(settings.ScreenMultiplier, 1, 9);
+                for (int i = 0; i < count; i++)
+                {
+                    TryRegister(ScreenJumpHotkeyBase + i, jumpMod, (uint)(Keys.D1 + i));
+                }
+            }
+
+            if (HotkeyHelper.TryParse(settings.ScreenStepLeftHotkey, out uint slMods, out uint slVk, allowSingleKey: true) && slMods != 0)
+            {
+                TryRegister(ScreenStepLeftHotkeyId, slMods, slVk);
+            }
+            if (HotkeyHelper.TryParse(settings.ScreenStepRightHotkey, out uint srMods, out uint srVk, allowSingleKey: true) && srMods != 0)
+            {
+                TryRegister(ScreenStepRightHotkeyId, srMods, srVk);
             }
         }
 
@@ -103,9 +148,9 @@ public sealed class TrayHost : ApplicationContext
                 if (Handle != IntPtr.Zero) base.WndProc(ref m);
                 return;
             }
-            else if (m.Msg == (int)Win32.WM_HOTKEY && m.WParam.ToInt32() == ModeSwitchHotkeyId)
+            else if (m.Msg == (int)Win32.WM_HOTKEY)
             {
-                _onHotkeyPressed();
+                _onHotkeyId(m.WParam.ToInt32());
             }
             else if (m.Msg == (int)Win32.WM_DISPLAYCHANGE || m.Msg == (int)Win32.WM_DPICHANGED)
             {
@@ -166,11 +211,7 @@ public sealed class TrayHost : ApplicationContext
         {
             if (Handle != IntPtr.Zero)
             {
-                if (_hotkeyRegistered)
-                {
-                    Win32.UnregisterHotKey(Handle, ModeSwitchHotkeyId);
-                    _hotkeyRegistered = false;
-                }
+                ClearAllHotkeys();
                 if (_wtsRegistered)
                 {
                     Win32.WTSUnRegisterSessionNotification(Handle);
@@ -266,7 +307,7 @@ public sealed class TrayHost : ApplicationContext
             onSafeModeReset: ScheduleSafeModeReset,
             onSystemChanged: reason => _driver.MarkNativeContentDirty(reason),
             onThemeChanged: HandleThemeChanged,
-            onHotkeyPressed: ToggleWorkModeByHotkey,
+            onHotkeyId: HandleGlobalHotkeyId,
             onSessionLock: HandleSessionLock,
             onSessionUnlock: HandleSessionUnlock,
             onPowerResume: HandlePowerResume);
@@ -376,7 +417,7 @@ public sealed class TrayHost : ApplicationContext
         _mouseHook.VisualHud = _visualHud;
 #endif
 
-        _msgWindow.UpdateGlobalHotkey(_settings.ModeSwitchHotkey);
+        SyncAllHotkeys();
 
         _trayIcon = new NotifyIcon
         {
@@ -426,7 +467,7 @@ public sealed class TrayHost : ApplicationContext
             _indicator,
             onEnabledChanged: SetEnabled,
             onModeChanged: SwitchWorkMode,
-            onHotkeyChanged: () => _msgWindow.UpdateGlobalHotkey(_settings.ModeSwitchHotkey),
+            onHotkeyChanged: SyncAllHotkeys,
             onOpenDebugWindow: ShowDebugWindow,
             onRestoreOriginalDesktop: () =>
             {
@@ -458,6 +499,23 @@ public sealed class TrayHost : ApplicationContext
         };
         _settingsWindow = win;
         return win;
+    }
+
+    private void SyncAllHotkeys()
+    {
+        _msgWindow.UpdateAllGlobalHotkeys(_settings);
+
+        uint singleLeftVk = 0;
+        if (HotkeyHelper.TryParse(_settings.ScreenStepLeftHotkey, out uint slMods, out uint slVk, allowSingleKey: true) && slMods == 0)
+        {
+            singleLeftVk = slVk;
+        }
+        uint singleRightVk = 0;
+        if (HotkeyHelper.TryParse(_settings.ScreenStepRightHotkey, out uint srMods, out uint srVk, allowSingleKey: true) && srMods == 0)
+        {
+            singleRightVk = srVk;
+        }
+        _mouseHook.UpdateSingleKeyStepHotkeys(singleLeftVk, singleRightVk);
     }
 
     public void ShowSettingsWindow()
@@ -510,6 +568,37 @@ public sealed class TrayHost : ApplicationContext
             Loc.T("LooongWindow 已就绪"),
             body,
             ToolTipIcon.Info);
+    }
+
+    private void HandleGlobalHotkeyId(int id)
+    {
+        if (_exiting || _pausedForLock || _sleepDetector.IsSleeping) return;
+        if (id == ModeSwitchHotkeyId)
+        {
+            ToggleWorkModeByHotkey();
+            return;
+        }
+        if (!_settings.Enabled) return;
+
+        if (id == QuickSearchHotkeyId)
+        {
+            _driver.ShowQuickSearchOverlay();
+        }
+        else if (id >= ScreenJumpHotkeyBase && id < ScreenJumpHotkeyBase + 9)
+        {
+            _driver.JumpToScreenIndex(id - ScreenJumpHotkeyBase);
+            if (_settings.EnableBottomIndicator) _indicator?.TriggerPreview(1100);
+        }
+        else if (id == ScreenStepLeftHotkeyId)
+        {
+            _driver.StepScreenByDelta(-1);
+            if (_settings.EnableBottomIndicator) _indicator?.TriggerPreview(1100);
+        }
+        else if (id == ScreenStepRightHotkeyId)
+        {
+            _driver.StepScreenByDelta(1);
+            if (_settings.EnableBottomIndicator) _indicator?.TriggerPreview(1100);
+        }
     }
 
     private void ToggleWorkModeByHotkey()
@@ -671,6 +760,7 @@ public sealed class TrayHost : ApplicationContext
         _settings.ScreenMultiplier = mult;
         _settings.Save();
         _engine.ApplySettings(_settings);
+        SyncAllHotkeys();
         _driver.RefreshCurrentFrame();
         if (_windowDriver.IsModeBActive)
         {

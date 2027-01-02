@@ -46,7 +46,7 @@
   - 完整快捷键支持：`Ctrl+C` / `Ctrl+X` / `Ctrl+V`、`Ctrl+A`、`Delete` / `Shift+Delete`、`F2` 原生样式内联重命名、`Alt+Enter` 属性、`F5` 刷新、`↑/↓/←/→` / `Home` / `End` 网格导航、**打字首字母定位**、`Ctrl+滚轮` 缩放图标。
   - 新拖入/重命名图标自动补齐系统快捷方式角标，并使用系统字体（`SPI_GETICONTITLELOGFONT`）+ 5×5 高斯投影渲染。
 - **底部水平仪与边缘毛玻璃光效**：
-  - 屏幕底部实时显示当前视口位置，支持双击/单击平滑跳转与双击居中回原点。
+  - 屏幕底部实时显示当前视口位置，支持按屏分段标尺刻度（中心最高向两侧递减，可开关）、双击/单击平滑跳转与双击居中回原点。
   - 滑动时两侧触发柔和边缘光晕，支持自定义颜色、宽度、强度、淡入淡出时长。
 - **智能自动休眠与多屏/DPI 适配**：
   - 全屏游戏、视频或最大化窗口时自动休眠避免误触。
@@ -59,14 +59,15 @@
 
 ### 环境要求
 - Windows 10 19041+ / Windows 11（64 位）
-- 直接下载 `LooongWindow-v1.1.0-win-x64-portable.zip`（约 7 MB，需 [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)）或 `LooongWindow-v1.1.0-win-x64-standalone.zip`（免安装运行时单文件版），解压运行 `LooongWindow.exe`（Release 版已彻底剔除调试模块以减小体积与占用）
+- 直接下载 `LooongWindow-v2.0.0-win-x64-portable.zip`（约 7.3 MB，需 [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)）或 `LooongWindow-v2.0.0-win-x64-standalone.zip`（免安装运行时单文件版），解压运行 `LooongWindow.exe`（Release 版已彻底剔除调试模块与零开销日志裁剪）
 
 ### 默认操作
 | 操作 | 说明 |
 | --- | --- |
 | **桌面空白处滚轮 / 触控板双指横滑** | 横向平滑滚动虚拟桌面 |
 | **按住 `Alt` + 任意位置滚轮** | 全局触发横移（可在设置中修改为 `Ctrl` / `Shift` / 关闭） |
-| **`/` 或 `Ctrl+Space`** | 跨屏极速搜索桌面图标（可在设置「快捷键」页改键或清空禁用） |
+| **`/` 或 `Ctrl+Space`** | 在鼠标当前位置呼出毛玻璃跨屏搜索，直接原地打开文件不跳回主屏（支持改键或禁用） |
+| **`←` / `→`（可自定义单键或组合键）** | 每次精确向左/向右切换一整屏（单键仅在桌面生效，设组合键可全局生效） |
 | **`Alt + 1~9`** | 一键丝滑飞跃到第 1~9 屏（可在设置「快捷键」页改修饰键或禁用） |
 | **`Ctrl` + 滚轮** | 实时缩放桌面图标大小 |
 | **底部水平仪双击** | 跳转至目标位置 / 双击中央回到原点 |

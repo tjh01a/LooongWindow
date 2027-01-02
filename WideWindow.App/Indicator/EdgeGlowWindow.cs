@@ -116,6 +116,7 @@ public sealed class EdgeGlowWindow : IDisposable
         _thread.Start();
         DebugLogger.Log("EdgeGlow", "Edge glow strips initialized (reusing bottom indicator renderer, vertical orientation).");
 
+#if DEBUG
         // Debug / tuning hook: LW_EDGE_PREVIEW=left|right[,ms] auto-plays the preview on startup.
         string? preview = Environment.GetEnvironmentVariable("LW_EDGE_PREVIEW");
         if (!string.IsNullOrWhiteSpace(preview))
@@ -124,6 +125,7 @@ public sealed class EdgeGlowWindow : IDisposable
             int ms = parts.Length > 1 && int.TryParse(parts[1], out int m) ? m : 5000;
             TriggerPreview(!preview.StartsWith("right", StringComparison.OrdinalIgnoreCase), ms);
         }
+#endif
     }
     public void TriggerPreview(bool left, int durationMs = 2200)
     {
@@ -269,7 +271,9 @@ public sealed class EdgeGlowWindow : IDisposable
                 PrepareSide(_right, targetR, rightX, winTop, bandW, winH, dpiScale, dt, fadeInSec, fadeOutSec, beadCenterU, centerGlow, wrap);
 
                 bool opAnimating = MathF.Abs(_left.Opacity - targetL) > 0.002f || MathF.Abs(_right.Opacity - targetR) > 0.002f;
-                bool beadAnimating = _engine.IsAnimating && _settings.EdgeGlowSpotFollowsLoop && !_settings.EdgeGlowUniformVertical;
+                bool anyVisible = _left.Opacity > 0.002f || _right.Opacity > 0.002f;
+                bool beadAnimating = (enabled || previewActive) && anyVisible &&
+                                     _engine.IsAnimating && _settings.EdgeGlowSpotFollowsLoop && !_settings.EdgeGlowUniformVertical;
                 bool needsFrame = opAnimating || beadAnimating;
 
                 if (!needsFrame)

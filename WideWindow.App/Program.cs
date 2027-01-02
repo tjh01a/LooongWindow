@@ -89,14 +89,15 @@ internal static class Program
         DesktopGpuRenderer? gpuRenderer = null;
         try
         {
-            gpuRenderer = new DesktopGpuRenderer(handles.ScreenWidth, handles.ScreenHeight, handles.Progman, handles.MonitorLeft, handles.MonitorTop);
+            var cb = DesktopGpuRenderer.ComputeSafeCanvasBounds(handles);
+            gpuRenderer = new DesktopGpuRenderer(cb.Width, cb.Height, handles.Progman, cb.Left, cb.Top);
         }
         catch (Exception ex)
         {
             DebugLogger.Log("GPU", $"DirectComposition init failed: {ex.Message}");
         }
 
-        var engine = new VirtualSpaceEngine(handles.ScreenWidth, handles.RefreshRateHz, settings);
+        var engine = new VirtualSpaceEngine(handles.ScreenWidth, handles.RefreshRateHz, settings, externalDriveMode: true);
         var driver = new DesktopIconDriver(handles, engine, settings, gpuRenderer);
         var windowDriver = new WindowManagerDriver(engine, settings, () => driver.Handles);
         var sleepDetector = new SleepDetector(() => driver.Handles, settings);
@@ -142,7 +143,7 @@ internal static class Program
             if (crashRecoveredWins > 0) recoveredFromCrash = true;
 
             // Start VBlank-locked master frame conductor AFTER initial capture so initial GPU setup runs undisturbed.
-            conductor = new FrameConductor(engine, driver, windowDriver, settings);
+            conductor = new FrameConductor(engine, driver, windowDriver);
             conductor.Start();
 
             try
@@ -207,6 +208,11 @@ internal static class Program
                 driver.NotifyWheelActivity(delta);
             };
             mouseHook.HotzoneWheelTriggered += () => indicator?.NotifyActivity();
+            mouseHook.SingleKeyScreenStep += delta =>
+            {
+                indicator?.NotifyActivity();
+                driver.StepScreenByDelta(delta);
+            };
 
             mouseHook.Start();
 
@@ -292,13 +298,18 @@ internal static class Program
 
     private static bool IsMutexHeld(string name)
     {
-        try
-        {
-            using var m = Mutex.OpenExisting(name);
-            return m != null;
-        }
-        catch { return false; }
+        const uint SYNCHRONIZE = 0x00100000;
+        IntPtr h = OpenMutex(SYNCHRONIZE, false, name);
+        if (h == IntPtr.Zero) return false;
+        CloseHandle(h);
+        return true;
     }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern IntPtr OpenMutex(uint dwDesiredAccess, bool bInheritHandle, string lpName);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr hObject);
 
     private static void TryCloseOtherEditionProcesses()
     {
